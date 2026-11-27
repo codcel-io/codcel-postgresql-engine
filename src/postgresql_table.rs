@@ -711,7 +711,7 @@ impl CodcelTable for PostgreSQLTable {
             Ok(response_value)
         } else {
             Err(format!(
-                "VLOOKUP: Search value {lookup_value} does not exist at column {:} for table {}",
+                "#N/A VLOOKUP: Search value {lookup_value} does not exist at column {:} for table {}",
                 result_column_index, self.table_name
             )
             .into())
@@ -990,13 +990,13 @@ impl CodcelTable for PostgreSQLTable {
                 if let Some(pos0) = pos_opt {
                     return Ok(Value::I32((pos0 + 1) as i32));
                 } else {
-                    return Err("MATCH: Position not found".into());
+                    return Err("#N/A MATCH: Position not found".into());
                 }
             }
         }
 
         Err(format!(
-            "MATCH: Search value {match_value} does not exist for table {} and match type {}",
+            "#N/A MATCH: Search value {match_value} does not exist for table {} and match type {}",
             self.table_name, match_type
         )
         .into())
@@ -1085,7 +1085,7 @@ impl CodcelTable for PostgreSQLTable {
                 // Return a single column by 1-based index
                 if col_idx <= 0 || (col_idx as usize) > data_cols_len {
                     return Err(format!(
-                        "Index: Row {row} and column {col_idx} position does not exist for table {}",
+                        "#REF! Index: Row {row} and column {col_idx} position does not exist for table {}",
                         self.table_name
                     )
                     .into());
@@ -1361,7 +1361,7 @@ impl CodcelTable for PostgreSQLTable {
                 // Single cell: given (row, column) using OFFSET/LIMIT (more efficient than ROW_NUMBER CTE)
                 if col_idx <= 0 || (col_idx as usize) > data_cols_len {
                     return Err(format!(
-                        "Index: Row {row} and column {col_idx} position does not exist for table {}",
+                        "#REF! Index: Row {row} and column {col_idx} position does not exist for table {}",
                         self.table_name
                     )
                     .into());
@@ -1493,7 +1493,7 @@ impl CodcelTable for PostgreSQLTable {
                 // Only one row exists: use `row` as column index
                 if row <= 0 || (row as usize) > data_cols_len {
                     return Err(format!(
-                        "Index: Row {row} and column none position does not exist for table {}",
+                        "#REF! Index: Row {row} and column none position does not exist for table {}",
                         self.table_name
                     )
                     .into());
@@ -1529,7 +1529,7 @@ impl CodcelTable for PostgreSQLTable {
             "none".to_string()
         };
         Err(format!(
-            "Index: Row {row} and column {col} position does not exist for table {tbl}",
+            "#REF! Index: Row {row} and column {col} position does not exist for table {tbl}",
             col = col_desc,
             tbl = self.table_name
         )
@@ -1596,7 +1596,7 @@ impl CodcelTable for PostgreSQLTable {
         }
 
         Err(format!(
-            "HLOOKUP: Search value {lookup_value} does not exist at row {row_index} for table {}",
+            "#N/A HLOOKUP: Search value {lookup_value} does not exist at row {row_index} for table {}",
             self.table_name
         )
         .into())
@@ -2066,7 +2066,7 @@ impl CodcelTable for PostgreSQLTable {
             Ok(Value::String(not_found))
         } else {
             Err(format!(
-                "XSEARCH: Search value {} does not exist for table {}",
+                "#N/A XSEARCH: Search value {} does not exist for table {}",
                 lookup_value, self.table_name
             )
             .into())
@@ -2268,7 +2268,7 @@ impl CodcelTable for PostgreSQLTable {
             }
 
             return Err(format!(
-                "XMATCH: Search value {match_value} does not exist for table {}",
+                "#N/A XMATCH: Search value {match_value} does not exist for table {}",
                 self.table_name
             )
             .into());
@@ -2469,11 +2469,11 @@ impl CodcelTable for PostgreSQLTable {
                 return Ok(Value::I32((pos0 + 1) as i32));
             }
 
-            return Err("MATCH: Position not found".into());
+            return Err("#N/A MATCH: Position not found".into());
         }
 
         Err(format!(
-            "XMATCH: Search value {match_value} does not exist for table {}",
+            "#N/A XMATCH: Search value {match_value} does not exist for table {}",
             self.table_name
         )
         .into())
