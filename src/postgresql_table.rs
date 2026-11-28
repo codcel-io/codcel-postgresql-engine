@@ -9,6 +9,7 @@ use crate::postgresql_table_loader::{
 };
 use async_trait::async_trait;
 use codcel_calculation_engine::input::Input;
+use codcel_calculation_engine::lookup_reference_base::filter_no_match_error;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
 use codcel_table_engine::codcel_table::CodcelTable;
@@ -2487,7 +2488,7 @@ impl CodcelTable for PostgreSQLTable {
     /// # Arguments
     ///
     /// * `condition` - The filter condition to apply (converted to SQL WHERE clause)
-    /// * `if_empty` - Value to return if no rows match (empty string returns `#CALC!` error)
+    /// * `if_empty` - Value to return if no rows match (empty: the `#CALC!` error)
     /// * `columns` - Comma-separated column names to include in the result
     /// * `table_functions` - Optional table functions for dynamic value resolution
     /// * `input` - Input context for table function evaluation
@@ -2497,7 +2498,7 @@ impl CodcelTable for PostgreSQLTable {
     ///
     /// A `Value::AreaValue` containing the filtered rows and selected columns.
     /// If no rows match and `if_empty` is not empty, returns `Value::String(if_empty)`.
-    /// If no rows match and `if_empty` is empty, returns `Value::String("#CALC!")`.
+    /// If no rows match and `if_empty` is empty, returns the `#CALC!` error, as Excel does.
     ///
     /// # Errors
     ///
@@ -2618,8 +2619,8 @@ impl CodcelTable for PostgreSQLTable {
         if !area.is_empty() {
             Ok(Value::AreaValue(area))
         } else if if_empty.is_empty() {
-            // TODO: CHECK IF WE SHOULD RAISE AN ERROR HERE INSTEAD???
-            Ok(Value::String("#CALC!".to_string()))
+            // Excel: nothing matches and no if_empty is #CALC!
+            Err(filter_no_match_error())
         } else {
             Ok(Value::String(if_empty.to_string()))
         }
@@ -2910,7 +2911,8 @@ impl CodcelTable for PostgreSQLTable {
         if !area.is_empty() {
             Ok(Value::AreaValue(area))
         } else if if_empty.is_empty() {
-            Ok(Value::String("#CALC!".to_string()))
+            // Excel: nothing matches and no if_empty is #CALC!
+            Err(filter_no_match_error())
         } else {
             Ok(Value::String(if_empty.to_string()))
         }
