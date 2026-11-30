@@ -2,7 +2,7 @@
 name = "codcel-postgresql-engine"
 version = "0.1.11"
 edition = "2021"
-rust-version = "1.94"
+rust-version = "1.95"
 authors = ["Codcel <support@codcel.io>"]
 description = "Excel lookups in Rust with full CRUD over PostgreSQL via sqlx: prepared-statement writes, pooled connections, tables bootstrapped from Parquet schemas. Part of Codcel (codcel.io): Excel in, real code out."
 readme = "README.md"
@@ -28,15 +28,15 @@ targets = ["x86_64-unknown-linux-gnu"]
 [dependencies]
 codcel-calculation-engine = { git = "https://github.com/codcel-io/codcel-calculation-engine.git", branch = "pre-release-0.1.11" }
 codcel-table-engine = { git = "https://github.com/codcel-io/codcel-table-engine.git", branch = "pre-release-0.1.11" }
-async-trait = "0.1.91"
-datafusion = "54.1.0"
-sqlx = { version = "0.9.0", features = ["runtime-tokio", "postgres"] }
-anyhow = "1.0.104"
+async-trait = "0.1.92"
+datafusion = "56.0.0"
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "postgres"] }
+anyhow = "1.0.105"
 chrono = "0.4.45"
-uuid = { version = "1.24.0", features = ["v4"] }
-whoami = "2.1.2"
-log = "0.4.33"
-futures = "0.3.33"
+uuid = { version = "1.29.3", features = ["v4"] }
+whoami = "2.1.3"
+log = "0.4.35"
+futures = "0.3.34"
 
 [lints.clippy]
 unwrap_used = "deny"
