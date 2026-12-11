@@ -5,6 +5,18 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Changelog
 
+## 0.2.0 (unreleased)
+
+Requires `codcel-calculation-engine` 0.2.0 and `codcel-table-engine` 0.2.0.
+
+### Changed
+
+- Table lookup errors have their Excel kind: a lookup that finds nothing is
+  `#N/A`, and a position outside the table is `#REF!`.
+- FILTER with no matching rows and no if_empty raises `#CALC!`, as the
+  calculation engine does, instead of returning the error's text.
+- Dependencies updated for security advisories.
+
 ## 0.1.10
 
 Requires `codcel-calculation-engine` 0.1.10 and `codcel-table-engine` 0.1.10.
