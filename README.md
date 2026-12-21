@@ -36,7 +36,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-codcel-postgresql-engine = "0.2.0"
+codcel-postgresql-engine = "0.2.1"
 ```
 
 Initialize a table:
