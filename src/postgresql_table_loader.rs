@@ -109,6 +109,7 @@ impl FromStr for PostgreSqlColumnType {
 /// * `column_name` - The name of the column as it appears in the PostgreSQL table
 /// * `sql_type` - The PostgreSQL data type for this column
 /// * `nullable` - Whether the column allows NULL values
+/// * `is_mixed` - Whether it is a column of text with numbers or booleans in it
 #[derive(Debug, Clone)]
 pub struct PostgresSqlColumn {
     /// The name of the column as it appears in the PostgreSQL table.
@@ -117,7 +118,13 @@ pub struct PostgresSqlColumn {
     pub sql_type: PostgreSqlColumnType,
     /// Whether the column allows NULL values.
     pub nullable: bool,
+    /// Whether this is a column of text with numbers or booleans in it, whose cells are returned as
+    /// those.
+    pub is_mixed: bool,
 }
+
+/// The metadata of the field of such a column in the Parquet file (`MIXED_COLUMN` in codcel-common).
+const MIXED_COLUMN: &str = "codcel.mixed";
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public API
@@ -321,6 +328,7 @@ fn get_postgresql_columns(
                         anyhow::anyhow!("invalid mapped pg type for {}: {e}", field.name())
                     })?,
                 nullable: is_optional,
+                is_mixed: field.metadata().contains_key(MIXED_COLUMN),
             })
         })
         .collect()
@@ -347,6 +355,7 @@ fn get_t_postgresql_columns(
                 column_name: "c0".into(),
                 sql_type: PostgreSqlColumnType::Text,
                 nullable: false,
+                is_mixed: false,
             });
         } else {
             let name = column_names[idx - 1].clone();
@@ -355,6 +364,7 @@ fn get_t_postgresql_columns(
                 column_name: name,
                 sql_type: col.sql_type,
                 nullable: is_optional,
+                is_mixed: col.is_mixed,
             });
         }
     }
@@ -562,7 +572,8 @@ fn bind_arrow_value(
     use DataType::*;
 
     if array.is_null(idx) {
-        qb.push_bind::<Option<String>>(None);
+        // Not a bound value: that has a type, and a text one is refused by a column of numbers.
+        qb.push("NULL");
         return Ok(());
     }
 
@@ -729,7 +740,9 @@ fn collect_existing_parts(base: &str) -> Vec<String> {
 
 async fn read_parquet_schema(path: &str) -> Result<SchemaRef> {
     let ctx = SessionContext::new();
-    ctx.register_parquet("tbl", path, Default::default())
+    // The metadata of the fields tells which columns are mixed.
+    let options = ParquetReadOptions::default().skip_metadata(false);
+    ctx.register_parquet("tbl", path, options)
         .await
         .with_context(|| format!("register_parquet({path})"))?;
     let df = ctx.table("tbl").await?;
@@ -763,6 +776,7 @@ mod tests {
             column_name: name.to_string(),
             sql_type,
             nullable,
+            is_mixed: false,
         }
     }
 
@@ -1249,9 +1263,9 @@ mod tests {
     }
 
     #[test]
-    fn bind_null_emits_one_placeholder() {
+    fn a_null_has_no_type() {
         let a = Int64Array::from(vec![None::<i64>]);
-        assert_eq!(bind_one(&a, 0).unwrap(), "$1");
+        assert_eq!(bind_one(&a, 0).unwrap(), "NULL");
     }
 
     #[test]

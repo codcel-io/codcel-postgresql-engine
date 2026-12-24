@@ -7,6 +7,46 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ## 0.2.2 (unreleased)
 
+### Fixed
+
+- The numbers and booleans in a column of text are returned as what they are, when the
+  Parquet file marks the column (field metadata `codcel.mixed`). They were text. `read_row` still gives the text.
+- A number or a boolean in a column of text is returned as what it is, not as text,
+  when it is marked (`typed_cell` in `codcel-table-engine`).
+- `VLOOKUP` and `HLOOKUP` without their last argument find the nearest value, not the
+  exact one. Of several equal values, an approximate lookup finds the one Excel finds.
+- Lookups along a row that goes on after the table's last column have blank cells there.
+- `MATCH` along a row that is not sorted gives Excel's result. Down a column it still
+  finds the nearest value, because the database does not keep the rows in an order.
+- `MATCH` with match type 0 takes the wildcards `*` and `?` in text.
+- `XLOOKUP` and `XMATCH` down a column find what Excel finds:
+  - searching last to first gives the last match. `XLOOKUP` failed with an SQL
+    error, for a column `c1` the table does not have;
+  - "next larger" and "next smaller" give the nearest value, not the first one;
+  - wildcards (match mode 2) work;
+  - a blank lookup value (`BLANK_LOOKUP_VALUE`) finds a blank cell;
+  - boolean columns can be searched.
+- `XLOOKUP` and `XMATCH` along a row find what Excel finds. "Next smaller" and
+  "next larger" were the wrong way round, the position was wrong for a row that is
+  not sorted, a blank cell moved the cells after it, and wildcards gave not found.
+  `XLOOKUP` failed with an SQL error, for a column `c0` the table does not have.
+- `INDEX` of all rows and columns works for columns that are not text.
+- `XLOOKUP` with text for a column of numbers gives not found. The text went into
+  the SQL query without quotes, which was an error and allowed SQL injection.
+- The values of a row returned by a lookup keep the order of their columns.
+- A table with a blank cell in an optional column of numbers loads. PostgreSQL
+  refused the blank, which was sent as text.
+- A table without rows can be read. It gives no rows, where it was an error, and
+  the `AVERAGE` of its columns is `#DIV/0!`, where it was 0.
+- `SUM`, `AVERAGE`, `MIN` and `MAX` count the numbers in a column of numbers and
+  text, or with blank cells, which is stored as text.
+- `SUM`, `AVERAGE`, `MIN`, `MAX` and `COUNT` of a `FILTER` or a table work for
+  whole numbers, as in `=MAX(FILTER(C2:C9,C2:C9>0))`. They failed because
+  PostgreSQL gives the result another type.
+- `COUNTA` over several columns counts cells, not rows, and `COUNT` counts only
+  numbers.
+- Two tables that create their database at the same moment no longer fail.
+
 ## 0.2.1 - 2026-12-21
 
 Requires `codcel-calculation-engine` 0.2.1 and `codcel-table-engine` 0.2.1.

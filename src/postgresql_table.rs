@@ -15,16 +15,13 @@ use codcel_calculation_engine::value_format::ValueFormat;
 use codcel_table_engine::codcel_table::CodcelTable;
 use codcel_table_engine::column_type::ColumnType;
 use codcel_table_engine::condition::Condition;
-use codcel_table_engine::searchable::{
-    find_exact_position, find_largest_position, find_smallest_position, Searchable,
-};
+use codcel_table_engine::row_match::{approximate_match_in_row, match_in_row};
 use codcel_table_engine::sql_modifiers::{SqlAggregate, SqlModifiers};
 use codcel_table_engine::table_constants::{
-    X_MATCH_MODE_EXACT, X_MATCH_MODE_EXACT_NEXT_LARGEST, X_MATCH_MODE_EXACT_NEXT_SMALLEST,
-    X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_BINARY_FIRST, X_SEARCH_MODE_BINARY_LAST,
-    X_SEARCH_MODE_FIRST, X_SEARCH_MODE_REVERSE,
+    like_pattern, BLANK_LOOKUP_VALUE, X_MATCH_MODE_EXACT, X_MATCH_MODE_EXACT_NEXT_LARGEST,
+    X_MATCH_MODE_EXACT_NEXT_SMALLEST, X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_REVERSE,
 };
-use codcel_table_engine::table_functions::TableFunctions;
+use codcel_table_engine::table_functions::{mixed_cell, typed_cell, TableFunctions};
 use futures::stream::{self, StreamExt};
 use log::debug;
 use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
@@ -45,6 +42,83 @@ fn escape_sql_string(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+/// The 1-based position of a row in the table, in the queries of [`PostgreSQLTable::search_query`].
+const ROW_POSITION: &str = "codcel_row_position";
+
+/// The comparison of an XLOOKUP or XMATCH: the column's expression and the SQL literal for
+/// `lookup_value`. `None` when the column can hold no such value: text in a column of numbers, say.
+/// The value comes from the caller, so nothing but a checked number or a quoted text is returned.
+fn search_operands(
+    lookup_value: &str,
+    quoted_column: &str,
+    column_type: &PostgreSqlColumnType,
+    value_format: &ValueFormat,
+) -> Option<(String, String)> {
+    match column_type {
+        PostgreSqlColumnType::Text => Some((
+            format!("UPPER({quoted_column})"),
+            format!("UPPER('{}')", escape_sql_string(lookup_value)),
+        )),
+        PostgreSqlColumnType::Boolean => {
+            let value = lookup_value.to_lowercase().parse::<bool>().ok()?;
+            Some((quoted_column.to_string(), value.to_string()))
+        }
+        PostgreSqlColumnType::Bytea => None,
+        _ => {
+            let number = lookup_value
+                .replace(&value_format.decimal_separator, ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())?;
+            Some((
+                format!("CAST({quoted_column} AS FLOAT)"),
+                format!("CAST('{number}' AS FLOAT)"),
+            ))
+        }
+    }
+}
+
+/// The SQL condition for the row an XLOOKUP or XMATCH finds: equal to the lookup value, or the
+/// nearest below or above it, or like its pattern. `None` when no row can match.
+fn search_condition(
+    lookup_value: &str,
+    quoted_column: &str,
+    column_type: &PostgreSqlColumnType,
+    quoted_table: &str,
+    match_mode: i32,
+    value_format: &ValueFormat,
+) -> Option<String> {
+    let is_text = matches!(column_type, PostgreSqlColumnType::Text);
+    if lookup_value == BLANK_LOOKUP_VALUE {
+        // A text cell without a value is stored as an empty text.
+        return Some(if is_text {
+            format!("COALESCE({quoted_column}, '') = ''")
+        } else {
+            format!("{quoted_column} IS NULL")
+        });
+    }
+    // Only text has wildcards: a number is looked up as it is.
+    let wildcard = match_mode == X_MATCH_MODE_WILDCARD && is_text;
+    let pattern = like_pattern(lookup_value);
+    let (column, value) = search_operands(
+        if wildcard { &pattern } else { lookup_value },
+        quoted_column,
+        column_type,
+        value_format,
+    )?;
+    // PostgreSQL has no MIN or MAX of booleans.
+    let nearest = |operator: &str, order: &str| {
+        format!("{column} = (SELECT {column} FROM {quoted_table} WHERE {column} {operator} {value} ORDER BY {column} {order} LIMIT 1)")
+    };
+    match match_mode {
+        _ if wildcard => Some(format!("{column} LIKE {value}")),
+        X_MATCH_MODE_EXACT | X_MATCH_MODE_WILDCARD => Some(format!("{column} = {value}")),
+        X_MATCH_MODE_EXACT_NEXT_SMALLEST => Some(nearest("<=", "DESC")),
+        X_MATCH_MODE_EXACT_NEXT_LARGEST => Some(nearest(">=", "ASC")),
+        _ => None,
+    }
+}
+
 /// Quote multiple column identifiers, splitting by comma
 fn quote_columns(columns: &str) -> String {
     columns
@@ -53,6 +127,94 @@ fn quote_columns(columns: &str) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// The SELECT expression for an aggregate over `columns`, of the rows a FILTER returns (`filtered`) or
+/// of the table itself. It is always a `DOUBLE PRECISION`: PostgreSQL's own type depends on the aggregate and the column (`COUNT` a bigint, `AVG` of integers a numeric).
+fn aggregate_select(
+    aggregate: &SqlAggregate,
+    columns: &[String],
+    column_types: &HashMap<String, ColumnType>,
+    filtered: bool,
+) -> String {
+    let double = |expression: &str| format!("CAST({expression} AS DOUBLE PRECISION)");
+    let expression = match aggregate {
+        SqlAggregate::Count => "COUNT(*)".to_string(),
+        // FILTER returns a blank cell as a value, which COUNTA counts.
+        SqlAggregate::CountA if filtered => format!("COUNT(*) * {}", columns.len().max(1)),
+        SqlAggregate::CountA => columns
+            .iter()
+            .map(|column| match column_types.get(column) {
+                // A text cell without a value is stored as an empty text.
+                Some(ColumnType::Text) => format!("COUNT(NULLIF({}, ''))", qident(column)),
+                _ => format!("COUNT({})", qident(column)),
+            })
+            .collect::<Vec<_>>()
+            .join(" + "),
+        SqlAggregate::CountNumbers => {
+            let counts: Vec<String> = columns
+                .iter()
+                .filter_map(|column| match column_types.get(column) {
+                    // A column of numbers and text is stored as text.
+                    Some(ColumnType::Text) => Some(format!(
+                        "COUNT(CASE WHEN {} ~ '{NUMBER_PATTERN}' THEN 1 END)",
+                        qident(column)
+                    )),
+                    Some(column_type) if column_type.is_numeric() => {
+                        Some(format!("COUNT({})", qident(column)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if counts.is_empty() {
+                "0".to_string()
+            } else {
+                counts.join(" + ")
+            }
+        }
+        _ => {
+            // Numbers only: Excel ignores text and booleans in a range.
+            let numeric: Vec<String> = columns
+                .iter()
+                .filter_map(|column| match column_types.get(column) {
+                    // A column of numbers and text, or with blank cells, is stored as text.
+                    Some(ColumnType::Text) => {
+                        let name = qident(column);
+                        Some(format!(
+                            "CASE WHEN {name} ~ '{NUMBER_PATTERN}' THEN {} END",
+                            double(&name)
+                        ))
+                    }
+                    Some(column_type) if column_type.is_numeric() => Some(double(&qident(column))),
+                    _ => None,
+                })
+                .collect();
+            if numeric.is_empty() {
+                // No column of numbers: there is nothing to aggregate, and text cannot be.
+                format!(
+                    "{}(CAST(NULL AS DOUBLE PRECISION))",
+                    aggregate.sql_function()
+                )
+            } else {
+                aggregate.build_aggregate_select(&numeric)
+            }
+        }
+    };
+    double(&expression)
+}
+
+impl PostgresSqlColumn {
+    /// The value of a cell of this column of text.
+    fn text(&self, text: String) -> Value {
+        if self.is_mixed {
+            mixed_cell(&text)
+        } else {
+            Value::String(text)
+        }
+    }
+}
+
+/// A text that is a number.
+const NUMBER_PATTERN: &str = r"^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$";
 
 /// Build SQL clause fragments from SqlModifiers.
 /// Returns (select_prefix, order_clause, limit_clause).
@@ -186,6 +348,9 @@ impl PostgreSQLTable {
         value_format: &ValueFormat,
     ) -> Value {
         if let Ok(text) = value.string(value_format) {
+            if let Some(typed) = typed_cell(&text) {
+                return typed;
+            }
             if let Some(func_name) = text.strip_prefix("*P*") {
                 // Parameterized table function: *P*template_name:const1:const2:...
                 if let Some(ref param_map) = table_functions.param_functions {
@@ -574,6 +739,84 @@ impl PostgreSQLTable {
         Ok(args)
     }
 
+    /// The query for the row an XLOOKUP or XMATCH finds in a column, reading `select` from it: the
+    /// first match, or the last when searching last to first. `None` when nothing can match.
+    fn search_query(
+        &self,
+        select: &str,
+        lookup_value: &str,
+        search_column: &str,
+        match_mode: Option<i32>,
+        search_mode: Option<i32>,
+        value_format: &ValueFormat,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let column = self.column_by_column_name(search_column).ok_or_else(|| {
+            format!(
+                "XLOOKUP: Column {search_column} does not exist for table {}",
+                self.table_name
+            )
+        })?;
+        let table = self.get_quoted_table_name();
+        let condition = search_condition(
+            lookup_value,
+            &self.get_quoted_column_name(search_column),
+            &column.sql_type,
+            table,
+            match_mode.unwrap_or(X_MATCH_MODE_EXACT),
+            value_format,
+        );
+        let order = if search_mode == Some(X_SEARCH_MODE_REVERSE) {
+            "DESC"
+        } else {
+            "ASC"
+        };
+        Ok(condition.map(|condition| {
+            format!("SELECT {select} FROM (SELECT ROW_NUMBER() OVER () AS {ROW_POSITION}, * FROM {table}) AS numbered WHERE {condition} ORDER BY {ROW_POSITION} {order} LIMIT 1")
+        }))
+    }
+
+    /// The cells of a row (1-based) in `columns`. A text cell without a value is stored as an empty
+    /// text, and is a blank here.
+    async fn row_cells(
+        &self,
+        columns: &str,
+        row: u32,
+    ) -> Result<Vec<Value>, Box<dyn Error + Send + Sync>> {
+        // The range can go on after the table's last column, where the cells are blank.
+        let names: Vec<&str> = columns.split(',').map(str::trim).collect();
+        let in_table = names
+            .iter()
+            .take_while(|name| self.column_by_column_name(name).is_some())
+            .count()
+            .max(1);
+        let sql_query = format!(
+            "SELECT {} FROM {} LIMIT 1 OFFSET $1",
+            quote_columns(&names[..in_table].join(",")),
+            self.get_quoted_table_name()
+        );
+        let found = sqlx::query(AssertSqlSafe(sql_query))
+            .bind(i64::from(row.saturating_sub(1)))
+            .fetch_optional(&self.db)
+            .await?;
+        if found.is_none() {
+            return Ok(vec![]);
+        }
+        names
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                if index >= in_table {
+                    return Ok(Value::None);
+                }
+                let cell = self.get_value_at_column_name_pos(&found, column, index)?;
+                Ok(match cell {
+                    Value::String(text) if text.is_empty() => Value::None,
+                    cell => cell,
+                })
+            })
+            .collect()
+    }
+
     fn get_value_at_column_name_pos(
         &self,
         row: &Option<PgRow>,
@@ -607,12 +850,12 @@ impl PostgreSQLTable {
                     PostgreSqlColumnType::Text => {
                         let v: Option<String> = row.try_get(pos)?;
                         Ok(match v {
-                            Some(val) => Value::String(val),
+                            Some(val) => column.text(val),
                             None => Value::OptionString(None),
                         })
                     }
                     PostgreSqlColumnType::Bytea => {
-                        let v: Option<Vec<u8>> = row.try_get(0)?;
+                        let v: Option<Vec<u8>> = row.try_get(pos)?;
                         Ok(match v {
                             Some(bytes) => {
                                 let s = String::from_utf8_lossy(&bytes).into_owned();
@@ -622,7 +865,7 @@ impl PostgreSQLTable {
                         })
                     }
                     PostgreSqlColumnType::Date | PostgreSqlColumnType::Timestamp => {
-                        let v: Option<f64> = row.try_get(0)?;
+                        let v: Option<f64> = row.try_get(pos)?;
                         Ok(match v {
                             Some(val) => Value::F64(val),
                             None => Value::OptionF64(None),
@@ -672,7 +915,7 @@ impl CodcelTable for PostgreSQLTable {
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        let operator = if range == Some(true) { "<=" } else { "=" };
+        let operator = if range.unwrap_or(true) { "<=" } else { "=" };
         let quoted_result_col = self.get_quoted_column_name(result_column_index);
         let quoted_search_col = self.get_quoted_column_name(search_column_index);
         let quoted_table = self.get_quoted_table_name();
@@ -756,6 +999,14 @@ impl CodcelTable for PostgreSQLTable {
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
         let match_type = match_type.unwrap_or(1);
 
+        if match_type == 0 && match_value.contains(['*', '?', '~']) {
+            // An exact MATCH takes wildcards, as an XMATCH with match mode 2 does.
+            let mode = Some(X_MATCH_MODE_WILDCARD);
+            return self
+                .x_match(match_value, mode, None, column, row, value_format)
+                .await;
+        }
+
         if row == 0 {
             // Vertical column search: return the 1-based row index of the matched row
             let col = self.column_by_column_name(column).ok_or_else(|| {
@@ -808,12 +1059,14 @@ impl CodcelTable for PostgreSQLTable {
             let sql_query = if match_type == 0 {
                 format!("{base} LIMIT 1", base = base_sql)
             } else {
-                format!(
-                    "{base} ORDER BY {order_col} {dir}, rn {dir} LIMIT 1",
-                    base = base_sql,
-                    order_col = order_col,
-                    dir = dir
-                )
+                // Of equal cells Excel gives the last, but for match type -1 the first one that is
+                // the value itself.
+                let tie = if match_type == -1 {
+                    format!("CASE WHEN {lhs} = {rhs} THEN rn ELSE -rn END ASC")
+                } else {
+                    "rn DESC".to_string()
+                };
+                format!("{base_sql} ORDER BY {order_col} {dir}, {tie} LIMIT 1")
             };
 
             let row_opt: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql_query))
@@ -826,173 +1079,15 @@ impl CodcelTable for PostgreSQLTable {
                 return Ok(Value::I32(rn as i32));
             }
         } else {
-            // Horizontal row search: compute position within the selected columns on a given row
-            // Parse and quote column names to prevent SQL injection
-            let selected_cols: Vec<String> = column
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let quoted_cols = selected_cols
-                .iter()
-                .map(|c| self.get_quoted_column_name(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            // Fetch the row using OFFSET/LIMIT (more efficient than ROW_NUMBER CTE)
-            let quoted_table = self.get_quoted_table_name();
-            let sql_query = format!(
-                "SELECT {cols} FROM {tbl} LIMIT 1 OFFSET $1",
-                tbl = quoted_table,
-                cols = quoted_cols
-            );
-
-            let row_pg = sqlx::query(AssertSqlSafe(sql_query))
-                .bind((row - 1) as i64) // Convert 1-based row to 0-based offset
-                .fetch_optional(&self.db)
-                .await?;
-
-            if let Some(pg_row) = row_pg {
-                // Map selected columns into Value list
-                let mut values: Vec<Value> = Vec::with_capacity(selected_cols.len());
-                for (idx, col_name) in selected_cols.iter().enumerate() {
-                    if let Some(col_def) = self.column_by_column_name(col_name) {
-                        match col_def.sql_type {
-                            PostgreSqlColumnType::Integer | PostgreSqlColumnType::BigInt => {
-                                let v: Option<i32> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::I32(x),
-                                    None => Value::OptionI32(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Real | PostgreSqlColumnType::DoublePrecision => {
-                                let v: Option<f64> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::F64(x),
-                                    None => Value::OptionF64(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Boolean => {
-                                let v: Option<bool> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::Bool(x),
-                                    None => Value::OptionBool(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Text => {
-                                let v: Option<String> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::String(x),
-                                    None => Value::OptionString(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Bytea => {
-                                let v: Option<Vec<u8>> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(bytes) => {
-                                        Value::String(String::from_utf8_lossy(&bytes).into_owned())
-                                    }
-                                    None => Value::OptionString(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Date | PostgreSqlColumnType::Timestamp => {
-                                let v: Option<f64> = pg_row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::F64(x),
-                                    None => Value::OptionF64(None),
-                                });
-                            }
-                        }
-                    } else {
-                        let v: Option<String> = pg_row.try_get(idx)?;
-                        values.push(match v {
-                            Some(x) => Value::String(x),
-                            None => Value::OptionString(None),
-                        });
-                    }
-                }
-
-                // Prepare match value (normalize decimal separator and case like Parquet search_value_pure)
-                let mv = match_value
-                    .replace(&value_format.decimal_separator, ".")
-                    .to_uppercase();
-
-                // Decide collection type and search accordingly
-                let all_f64 = values.iter().all(|v| matches!(v, Value::F64(_)));
-                let all_i32 = values.iter().all(|v| matches!(v, Value::I32(_)));
-                let mixed_f64_i32 = values
-                    .iter()
-                    .all(|v| matches!(v, Value::F64(_) | Value::I32(_)));
-                let contains_string = values.iter().any(|v| matches!(v, Value::String(_)));
-
-                let pos_opt = if all_f64 {
-                    let vals: Vec<f64> = values
-                        .into_iter()
-                        .map(|v| match v {
-                            Value::F64(x) => x,
-                            _ => 0.0,
-                        })
-                        .collect();
-                    match match_type {
-                        -1 => find_smallest_position(&vals, &mv),
-                        0 => find_exact_position(&vals, &mv),
-                        1 => find_largest_position(&vals, &mv),
-                        _ => None,
-                    }
-                } else if all_i32 {
-                    let vals: Vec<i32> = values
-                        .into_iter()
-                        .map(|v| match v {
-                            Value::I32(x) => x,
-                            _ => 0,
-                        })
-                        .collect();
-                    match match_type {
-                        -1 => find_smallest_position(&vals, &mv),
-                        0 => find_exact_position(&vals, &mv),
-                        1 => find_largest_position(&vals, &mv),
-                        _ => None,
-                    }
-                } else if mixed_f64_i32 {
-                    let vals: Vec<f64> = values
-                        .into_iter()
-                        .map(|v| match v {
-                            Value::F64(x) => x,
-                            Value::I32(x) => x as f64,
-                            _ => 0.0,
-                        })
-                        .collect();
-                    match match_type {
-                        -1 => find_smallest_position(&vals, &mv),
-                        0 => find_exact_position(&vals, &mv),
-                        1 => find_largest_position(&vals, &mv),
-                        _ => None,
-                    }
-                } else if contains_string {
-                    let vals: Vec<String> = values
-                        .into_iter()
-                        .map(|v| match v {
-                            Value::F64(x) => x.to_string(),
-                            Value::I32(x) => x.to_string(),
-                            Value::String(s) => s,
-                            _ => String::new(),
-                        })
-                        .collect();
-                    match match_type {
-                        -1 => find_smallest_position(&vals, &mv),
-                        0 => find_exact_position(&vals, &mv),
-                        1 => find_largest_position(&vals, &mv),
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(pos0) = pos_opt {
-                    return Ok(Value::I32((pos0 + 1) as i32));
-                } else {
-                    return Err("#N/A MATCH: Position not found".into());
-                }
+            // Horizontal row search: the position within the selected columns on a given row
+            let cells = self.row_cells(column, row).await?;
+            let position = if match_type == 0 {
+                match_in_row(match_value, cells, None, None, value_format)
+            } else {
+                approximate_match_in_row(match_value, cells, match_type < 0, value_format)
+            };
+            if let Some(position) = position {
+                return Ok(Value::I32(position));
             }
         }
 
@@ -1133,7 +1228,7 @@ impl CodcelTable for PostgreSQLTable {
                             PostgreSqlColumnType::Text => {
                                 let v: Option<String> = rowv.try_get(0)?;
                                 match v {
-                                    Some(x) => Value::String(x),
+                                    Some(x) => col_meta.text(x),
                                     None => Value::OptionString(None),
                                 }
                             }
@@ -1167,7 +1262,7 @@ impl CodcelTable for PostgreSQLTable {
                             )
                             .await
                         })
-                        .buffer_unordered(10)
+                        .buffered(10)
                         .collect()
                         .await;
                 }
@@ -1220,7 +1315,7 @@ impl CodcelTable for PostgreSQLTable {
                                 PostgreSqlColumnType::Text => {
                                     let v: Option<String> = rowv.try_get(ci)?;
                                     match v {
-                                        Some(x) => Value::String(x),
+                                        Some(x) => col_meta.text(x),
                                         None => Value::OptionString(None),
                                     }
                                 }
@@ -1257,7 +1352,7 @@ impl CodcelTable for PostgreSQLTable {
                             )
                             .await
                         })
-                        .buffer_unordered(10)
+                        .buffered(10)
                         .collect()
                         .await;
                     return Ok(Value::VecValue(out));
@@ -1312,7 +1407,7 @@ impl CodcelTable for PostgreSQLTable {
                                 PostgreSqlColumnType::Text => {
                                     let v: Option<String> = rowv.try_get(idx)?;
                                     match v {
-                                        Some(x) => Value::String(x),
+                                        Some(x) => col_meta.text(x),
                                         None => Value::OptionString(None),
                                     }
                                 }
@@ -1353,7 +1448,7 @@ impl CodcelTable for PostgreSQLTable {
                             )
                             .await
                         })
-                        .buffer_unordered(10)
+                        .buffered(10)
                         .collect()
                         .await;
                     return Ok(Value::VecValue(row_vals));
@@ -1444,7 +1539,7 @@ impl CodcelTable for PostgreSQLTable {
                                 PostgreSqlColumnType::Text => {
                                     let v: Option<String> = rowv.try_get(idx)?;
                                     match v {
-                                        Some(x) => Value::String(x),
+                                        Some(x) => col_meta.text(x),
                                         None => Value::OptionString(None),
                                     }
                                 }
@@ -1485,7 +1580,7 @@ impl CodcelTable for PostgreSQLTable {
                             )
                             .await
                         })
-                        .buffer_unordered(10)
+                        .buffered(10)
                         .collect()
                         .await;
                     return Ok(Value::VecValue(row_vals));
@@ -1573,7 +1668,7 @@ impl CodcelTable for PostgreSQLTable {
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
         // Mirror Parquet implementation: find the matching column in the first row,
         // then return the value at (row_index, found_column)
-        let range = range.unwrap_or(false);
+        let range = range.unwrap_or(true);
         let match_type = if range { Some(1) } else { Some(0) };
 
         if let Ok(value) = self
@@ -1652,130 +1747,16 @@ impl CodcelTable for PostgreSQLTable {
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        // Helper: mimic Parquet's search_value_column for Postgres types
-        // Use proper escaping/quoting to prevent SQL injection
-        let quoted_search_col = self.get_quoted_column_name(search_column);
-        let mut lookup_expr = lookup_value.to_string();
-        let mut search_col_expr = quoted_search_col.clone();
-        if let Some(col) = self.column_by_column_name(search_column) {
-            match col.sql_type {
-                PostgreSqlColumnType::Text => {
-                    let escaped = escape_sql_string(&lookup_value.to_uppercase());
-                    lookup_expr = format!("'{}'", escaped);
-                    search_col_expr = format!("UPPER({})", quoted_search_col);
-                }
-                _ => {
-                    lookup_expr = lookup_value.replace(&value_format.decimal_separator, ".");
-                }
-            }
-        }
-
         if row == 0 {
             // Vertical search
-            let match_mode = match_mode.unwrap_or(X_MATCH_MODE_EXACT);
-            let search_mode = search_mode.unwrap_or(X_SEARCH_MODE_FIRST);
-
-            // Quote identifiers for SQL safety
-            let quoted_columns = quote_columns(columns);
-            let quoted_table = self.get_quoted_table_name();
-
-            // Build SQL similar to Parquet's x_search_query
-            let sql_query = match match_mode {
-                X_MATCH_MODE_EXACT => match search_mode {
-                    X_SEARCH_MODE_FIRST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = {} LIMIT 1",
-                            quoted_columns, quoted_table, search_col_expr, lookup_expr
-                        )
-                    }
-                    X_SEARCH_MODE_REVERSE => {
-                        // Note: mirrors Parquet logic using MAX(c1)
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = (SELECT MAX(\"c1\") FROM {} WHERE {} = {}) LIMIT 1",
-                            quoted_columns, quoted_table, search_col_expr, quoted_table, search_col_expr, lookup_expr
-                        )
-                    }
-                    X_SEARCH_MODE_BINARY_FIRST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = {} ORDER BY {} ASC LIMIT 1",
-                            quoted_columns,
-                            quoted_table,
-                            search_col_expr,
-                            lookup_expr,
-                            search_col_expr
-                        )
-                    }
-                    X_SEARCH_MODE_BINARY_LAST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = {} ORDER BY {} DESC LIMIT 1",
-                            quoted_columns,
-                            quoted_table,
-                            search_col_expr,
-                            lookup_expr,
-                            search_col_expr
-                        )
-                    }
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_EXACT_NEXT_LARGEST => match search_mode {
-                    X_SEARCH_MODE_FIRST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} >= {} LIMIT 1",
-                            quoted_columns, quoted_table, search_col_expr, lookup_expr
-                        )
-                    }
-                    X_SEARCH_MODE_REVERSE => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = (SELECT MIN(\"c1\") FROM {} WHERE {} >= {}) LIMIT 1",
-                            quoted_columns, quoted_table, search_col_expr, quoted_table, search_col_expr, lookup_expr
-                        )
-                    }
-                    X_SEARCH_MODE_BINARY_FIRST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} >= {} ORDER BY {} ASC LIMIT 1",
-                            quoted_columns,
-                            quoted_table,
-                            search_col_expr,
-                            lookup_expr,
-                            search_col_expr
-                        )
-                    }
-                    X_SEARCH_MODE_BINARY_LAST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} >= {} ORDER BY {} DESC LIMIT 1",
-                            quoted_columns,
-                            quoted_table,
-                            search_col_expr,
-                            lookup_expr,
-                            search_col_expr
-                        )
-                    }
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_EXACT_NEXT_SMALLEST => match search_mode {
-                    X_SEARCH_MODE_FIRST | X_SEARCH_MODE_REVERSE | X_SEARCH_MODE_BINARY_FIRST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} = (SELECT MAX({}) FROM {} WHERE {} <= {}) LIMIT 1",
-                            quoted_columns, quoted_table, search_col_expr, search_col_expr, quoted_table, search_col_expr, lookup_expr
-                        )
-                    }
-                    X_SEARCH_MODE_BINARY_LAST => {
-                        format!(
-                            "SELECT {} FROM {} WHERE {} <= {} ORDER BY {} DESC LIMIT 1",
-                            quoted_columns,
-                            quoted_table,
-                            search_col_expr,
-                            lookup_expr,
-                            search_col_expr
-                        )
-                    }
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_WILDCARD => String::new(),
-                _ => String::new(),
-            };
-
-            if !sql_query.is_empty() {
+            if let Some(sql_query) = self.search_query(
+                &quote_columns(columns),
+                lookup_value,
+                search_column,
+                match_mode,
+                search_mode,
+                value_format,
+            )? {
                 let selected_cols: Vec<String> = columns
                     .split(',')
                     .map(|s| s.trim().to_string())
@@ -1819,7 +1800,7 @@ impl CodcelTable for PostgreSQLTable {
                                 )
                                 .await
                             })
-                            .buffer_unordered(10)
+                            .buffered(10)
                             .collect()
                             .await;
                         Ok(Value::VecValue(out_vals))
@@ -1827,238 +1808,42 @@ impl CodcelTable for PostgreSQLTable {
                 }
             }
         } else {
-            // Horizontal search
-            let match_mode = match_mode.unwrap_or_default();
-            // Similar to Parquet's search_value_pure
-            let mut match_value = lookup_value.replace(&value_format.decimal_separator, ".");
-            if match_value.parse::<f64>().is_err() {
-                match_value = lookup_value.to_uppercase();
-            }
-
-            // Save row parameter before it gets shadowed
-            let row_num = row as i64;
-
-            let quoted_search_cols: Vec<String> = search_column
-                .split(',')
-                .map(|s| self.get_quoted_column_name(s.trim()))
-                .collect();
-            let sql_query = format!(
-                "SELECT {} FROM {} WHERE {} = $1 LIMIT 1",
-                quoted_search_cols.join(", "),
-                self.get_quoted_table_name(),
-                self.get_quoted_column_name("c0")
+            // Horizontal search: the column found, without the row searched
+            let position = match_in_row(
+                lookup_value,
+                self.row_cells(search_column, row).await?,
+                match_mode,
+                search_mode,
+                value_format,
             );
-            let row_opt = sqlx::query(AssertSqlSafe(sql_query))
-                .bind(row_num)
-                .fetch_optional(&self.db)
-                .await?;
-            if let Some(row) = row_opt {
-                let selected_cols: Vec<String> = search_column
+            if let Some(position) = position {
+                let column = columns
                     .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-
-                // Collect values from the row across the selected columns
-                let mut values: Vec<Value> = Vec::with_capacity(selected_cols.len());
-                for (idx, col_name) in selected_cols.iter().enumerate() {
-                    if let Some(col) = self.column_by_column_name(col_name) {
-                        match col.sql_type {
-                            PostgreSqlColumnType::Integer | PostgreSqlColumnType::BigInt => {
-                                let v: Option<i32> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::I32(x),
-                                    None => Value::OptionI32(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Real | PostgreSqlColumnType::DoublePrecision => {
-                                let v: Option<f64> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::F64(x),
-                                    None => Value::OptionF64(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Boolean => {
-                                let v: Option<bool> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::Bool(x),
-                                    None => Value::OptionBool(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Text => {
-                                let v: Option<String> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::String(x),
-                                    None => Value::OptionString(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Bytea => {
-                                let v: Option<Vec<u8>> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(bytes) => {
-                                        Value::String(String::from_utf8_lossy(&bytes).into_owned())
-                                    }
-                                    None => Value::OptionString(None),
-                                });
-                            }
-                            PostgreSqlColumnType::Date | PostgreSqlColumnType::Timestamp => {
-                                let v: Option<f64> = row.try_get(idx)?;
-                                values.push(match v {
-                                    Some(x) => Value::F64(x),
-                                    None => Value::OptionF64(None),
-                                });
-                            }
-                        }
-                    } else {
-                        let v: Option<String> = row.try_get(idx)?;
-                        values.push(match v {
-                            Some(x) => Value::String(x),
-                            None => Value::OptionString(None),
-                        });
-                    }
+                    .nth(usize::try_from(position)?.saturating_sub(1))
+                    .ok_or("#N/A XLOOKUP: Position not found")?
+                    .trim();
+                let sql_query = format!(
+                    "SELECT {} FROM (SELECT ROW_NUMBER() OVER () AS {ROW_POSITION}, * FROM {}) AS numbered WHERE {ROW_POSITION} <> $1 ORDER BY {ROW_POSITION}",
+                    self.get_quoted_column_name(column),
+                    self.get_quoted_table_name()
+                );
+                let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
+                    .bind(i64::from(row))
+                    .fetch_all(&self.db)
+                    .await?;
+                let mut values: Vec<Value> = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let value = self.get_value_at_column_name_pos(&Some(row), column, 0)?;
+                    let value = PostgreSQLTable::apply_table_functions_to_value(
+                        value,
+                        table_functions,
+                        input,
+                        value_format,
+                    )
+                    .await;
+                    values.push(value);
                 }
-
-                // Process horizontal match results similar to Parquet
-                let search_mode = search_mode.unwrap_or(1);
-                let mut pos_opt: Option<usize> = None;
-
-                // Define helper to adjust ordering
-                let adjust_order_f64 = |vals: &mut Vec<f64>| match search_mode {
-                    -1 => vals.reverse(),
-                    2 => vals.sort_by(|a, b| a.total_cmp(b)),
-                    -2 => vals.sort_by(|a, b| b.total_cmp(a)),
-                    _ => {}
-                };
-                let adjust_order_i32 = |vals: &mut Vec<i32>| match search_mode {
-                    -1 => vals.reverse(),
-                    2 => vals.sort(),
-                    -2 => vals.sort_by(|a, b| b.cmp(a)),
-                    _ => {}
-                };
-                let adjust_order_string = |vals: &mut Vec<String>| match search_mode {
-                    -1 => vals.reverse(),
-                    2 => vals.sort(),
-                    -2 => vals.sort_by(|a, b| b.cmp(a)),
-                    _ => {}
-                };
-
-                let all_f64 = values.iter().all(|v| matches!(v, Value::F64(_)));
-                let all_i32 = values.iter().all(|v| matches!(v, Value::I32(_)));
-                let mixed_f64_i32 = values
-                    .iter()
-                    .all(|v| matches!(v, Value::F64(_) | Value::I32(_)));
-                let contains_string = values.iter().any(|v| matches!(v, Value::String(_)));
-
-                if all_f64 {
-                    let mut vals: Vec<f64> = values
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            Value::F64(x) => Some(x),
-                            _ => None,
-                        })
-                        .collect();
-                    adjust_order_f64(&mut vals);
-                    let col = &vals as &dyn Searchable;
-                    pos_opt = match match_mode {
-                        -1 => find_smallest_position(col, &match_value),
-                        0 => find_exact_position(col, &match_value),
-                        1 => find_largest_position(col, &match_value),
-                        2 => None,
-                        _ => None,
-                    };
-                } else if all_i32 {
-                    let mut vals: Vec<i32> = values
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            Value::I32(x) => Some(x),
-                            _ => None,
-                        })
-                        .collect();
-                    adjust_order_i32(&mut vals);
-                    let col = &vals as &dyn Searchable;
-                    pos_opt = match match_mode {
-                        -1 => find_smallest_position(col, &match_value),
-                        0 => find_exact_position(col, &match_value),
-                        1 => find_largest_position(col, &match_value),
-                        2 => None,
-                        _ => None,
-                    };
-                } else if mixed_f64_i32 {
-                    let mut vals: Vec<f64> = values
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            Value::F64(x) => Some(x),
-                            Value::I32(x) => Some(x as f64),
-                            _ => None,
-                        })
-                        .collect();
-                    adjust_order_f64(&mut vals);
-                    let col = &vals as &dyn Searchable;
-                    pos_opt = match match_mode {
-                        -1 => find_smallest_position(col, &match_value),
-                        0 => find_exact_position(col, &match_value),
-                        1 => find_largest_position(col, &match_value),
-                        2 => None,
-                        _ => None,
-                    };
-                } else if contains_string {
-                    let mut vals: Vec<String> = values
-                        .into_iter()
-                        .filter_map(|v| match v {
-                            Value::F64(x) => Some(x.to_string()),
-                            Value::I32(x) => Some(x.to_string()),
-                            Value::String(s) => Some(s),
-                            _ => None,
-                        })
-                        .collect();
-                    adjust_order_string(&mut vals);
-                    let col = &vals as &dyn Searchable;
-                    pos_opt = match match_mode {
-                        -1 => find_smallest_position(col, &match_value),
-                        0 => find_exact_position(col, &match_value),
-                        1 => find_largest_position(col, &match_value),
-                        2 => None,
-                        _ => None,
-                    };
-                }
-
-                if let Some(pos) = pos_opt {
-                    let col_index = (pos + 1) as i32; // 1-based as in Parquet
-                    let target_col = format!("c{}", col_index);
-                    let sql_query = format!(
-                        "SELECT {} FROM {} WHERE {} <> $1",
-                        self.get_quoted_column_name(&target_col),
-                        self.get_quoted_table_name(),
-                        self.get_quoted_column_name("c0")
-                    );
-                    let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
-                        .bind(row_num)
-                        .fetch_all(&self.db)
-                        .await?;
-                    // First collect all values (with error handling)
-                    let values: Result<Vec<Value>, _> = rows
-                        .into_iter()
-                        .map(|pg_row| {
-                            self.get_value_at_column_name_pos(&Some(pg_row), &target_col, 0)
-                        })
-                        .collect();
-                    let values = values?;
-                    // Then apply table functions concurrently
-                    let out_vals: Vec<Value> = stream::iter(values)
-                        .map(|v| async {
-                            PostgreSQLTable::apply_table_functions_to_value(
-                                v,
-                                table_functions,
-                                input,
-                                value_format,
-                            )
-                            .await
-                        })
-                        .buffer_unordered(10)
-                        .collect()
-                        .await;
-                    return Ok(Value::VecValue(out_vals));
-                }
+                return Ok(Value::VecValue(values));
             }
         }
 
@@ -2115,8 +1900,8 @@ impl CodcelTable for PostgreSQLTable {
             columns,
             row,
             None,
-            Some(-1),
-            None,
+            Some(X_MATCH_MODE_EXACT_NEXT_SMALLEST),
+            Some(X_SEARCH_MODE_REVERSE),
             table_functions,
             input,
             value_format,
@@ -2168,103 +1953,21 @@ impl CodcelTable for PostgreSQLTable {
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
         // Follow ParquetTable::x_match semantics adapted for PostgreSQL
-        let match_mode = match_mode.unwrap_or(X_MATCH_MODE_EXACT);
-        let search_mode = search_mode.unwrap_or(X_SEARCH_MODE_FIRST);
-
         if row == 0 {
             // VERTICAL COLUMN SEARCH: return the 1-based row index (like c0 in Parquet)
-            let col = self.column_by_column_name(column).ok_or_else(|| {
-                format!(
-                    "XMATCH: Column {column} does not exist for table {}",
-                    self.table_name
-                )
-            })?;
-
-            // Build comparison/ordering expressions and bound value
-            let quoted_col = self.get_quoted_column_name(column);
-            let (lhs, rhs, order_col, bind_val) = match col.sql_type {
-                PostgreSqlColumnType::Text => (
-                    format!("UPPER({})", quoted_col),
-                    "UPPER($1)".to_string(),
-                    format!("UPPER({})", quoted_col),
-                    match_value.to_string(),
-                ),
-                _ => (
-                    format!("CAST({} AS FLOAT)", quoted_col),
-                    "CAST($1 AS FLOAT)".to_string(),
-                    quoted_col.clone(),
-                    match_value.replace(&value_format.decimal_separator, "."),
-                ),
-            };
-
-            // Base CTE with row numbers to emulate Parquet's c0
-            let quoted_table = self.get_quoted_table_name();
-            let base = format!(
-                "WITH s AS (SELECT ROW_NUMBER() OVER () AS rn, * FROM {tbl})",
-                tbl = quoted_table
-            );
-
-            let sql_query = match match_mode {
-                X_MATCH_MODE_EXACT => match search_mode {
-                    X_SEARCH_MODE_FIRST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} = {rhs} ORDER BY rn ASC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs
-                    ),
-                    X_SEARCH_MODE_REVERSE => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} = {rhs} ORDER BY rn DESC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs
-                    ),
-                    X_SEARCH_MODE_BINARY_FIRST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} = {rhs} ORDER BY {order_col} ASC, rn ASC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    X_SEARCH_MODE_BINARY_LAST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} = {rhs} ORDER BY {order_col} DESC, rn DESC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_EXACT_NEXT_LARGEST => match search_mode {
-                    X_SEARCH_MODE_FIRST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} >= {rhs} ORDER BY rn ASC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs
-                    ),
-                    X_SEARCH_MODE_REVERSE => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} >= {rhs} ORDER BY rn DESC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs
-                    ),
-                    X_SEARCH_MODE_BINARY_FIRST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} >= {rhs} ORDER BY {order_col} ASC, rn ASC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    X_SEARCH_MODE_BINARY_LAST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} >= {rhs} ORDER BY {order_col} DESC, rn DESC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_EXACT_NEXT_SMALLEST => match search_mode {
-                    X_SEARCH_MODE_FIRST | X_SEARCH_MODE_REVERSE | X_SEARCH_MODE_BINARY_FIRST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} = (SELECT MAX({order_col}) FROM s WHERE {lhs} <= {rhs}) LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    X_SEARCH_MODE_BINARY_LAST => format!(
-                        "{base} SELECT rn FROM s WHERE {lhs} <= {rhs} ORDER BY {order_col} DESC, rn DESC LIMIT 1",
-                        base = base, lhs = lhs, rhs = rhs, order_col = order_col
-                    ),
-                    _ => String::new(),
-                },
-                X_MATCH_MODE_WILDCARD => String::new(), // TODO: wildcard matching not implemented
-                _ => String::new(),
-            };
-
-            if !sql_query.is_empty() {
-                let rn_opt: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql_query))
-                    .bind(bind_val)
+            if let Some(sql_query) = self.search_query(
+                ROW_POSITION,
+                match_value,
+                column,
+                match_mode,
+                search_mode,
+                value_format,
+            )? {
+                let position: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql_query))
                     .fetch_optional(&self.db)
                     .await?;
-                if let Some(rn) = rn_opt {
-                    return Ok(Value::I32(rn as i32));
+                if let Some(position) = position {
+                    return Ok(Value::I32(position as i32));
                 }
             }
 
@@ -2275,209 +1978,16 @@ impl CodcelTable for PostgreSQLTable {
             .into());
         }
 
-        // HORIZONTAL ROW SEARCH: match within a given row across the provided columns
-        // Use OFFSET/LIMIT (more efficient than ROW_NUMBER CTE)
-        let quoted_table = self.get_quoted_table_name();
-        let quoted_cols = quote_columns(column);
-        let sql_query = format!(
-            "SELECT {cols} FROM {tbl} LIMIT 1 OFFSET $1",
-            tbl = quoted_table,
-            cols = quoted_cols
-        );
-
-        let row_pg = sqlx::query(AssertSqlSafe(sql_query))
-            .bind((row - 1) as i64) // Convert 1-based row to 0-based offset
-            .fetch_optional(&self.db)
-            .await?;
-
-        if let Some(pg_row) = row_pg {
-            // Gather the selected column values
-            let selected_cols: Vec<String> = column
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-
-            let mut values: Vec<Value> = Vec::with_capacity(selected_cols.len());
-            for (idx, col_name) in selected_cols.iter().enumerate() {
-                if let Some(col_def) = self.column_by_column_name(col_name) {
-                    match col_def.sql_type {
-                        PostgreSqlColumnType::Integer | PostgreSqlColumnType::BigInt => {
-                            let v: Option<i32> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(x) => Value::I32(x),
-                                None => Value::OptionI32(None),
-                            });
-                        }
-                        PostgreSqlColumnType::Real | PostgreSqlColumnType::DoublePrecision => {
-                            let v: Option<f64> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(x) => Value::F64(x),
-                                None => Value::OptionF64(None),
-                            });
-                        }
-                        PostgreSqlColumnType::Boolean => {
-                            let v: Option<bool> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(x) => Value::Bool(x),
-                                None => Value::OptionBool(None),
-                            });
-                        }
-                        PostgreSqlColumnType::Text => {
-                            let v: Option<String> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(x) => Value::String(x),
-                                None => Value::OptionString(None),
-                            });
-                        }
-                        PostgreSqlColumnType::Bytea => {
-                            let v: Option<Vec<u8>> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(bytes) => {
-                                    Value::String(String::from_utf8_lossy(&bytes).into_owned())
-                                }
-                                None => Value::OptionString(None),
-                            });
-                        }
-                        PostgreSqlColumnType::Date | PostgreSqlColumnType::Timestamp => {
-                            let v: Option<f64> = pg_row.try_get(idx)?;
-                            values.push(match v {
-                                Some(x) => Value::F64(x),
-                                None => Value::OptionF64(None),
-                            });
-                        }
-                    }
-                } else {
-                    let v: Option<String> = pg_row.try_get(idx)?;
-                    values.push(match v {
-                        Some(x) => Value::String(x),
-                        None => Value::OptionString(None),
-                    });
-                }
-            }
-
-            // Normalize the match_value similar to Parquet's search_value_pure
-            let mut mv = match_value.replace(&value_format.decimal_separator, ".");
-            if mv.parse::<f64>().is_err() {
-                mv = match_value.to_uppercase();
-            }
-
-            // Apply search_mode ordering and find position depending on types
-            let sm = search_mode;
-            let mut pos_opt: Option<usize> = None;
-
-            let all_f64 = values.iter().all(|v| matches!(v, Value::F64(_)));
-            let all_i32 = values.iter().all(|v| matches!(v, Value::I32(_)));
-            let mixed_f64_i32 = values
-                .iter()
-                .all(|v| matches!(v, Value::F64(_) | Value::I32(_)));
-            let contains_string = values.iter().any(|v| matches!(v, Value::String(_)));
-
-            if all_f64 {
-                let mut vals: Vec<f64> = values
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        Value::F64(x) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                match sm {
-                    -1 => vals.reverse(),
-                    2 => vals.sort_by(|a, b| a.total_cmp(b)),
-                    -2 => vals.sort_by(|a, b| b.total_cmp(a)),
-                    _ => {}
-                }
-                let col = &vals as &dyn Searchable;
-                pos_opt = match match_mode {
-                    -1 => find_smallest_position(col, &mv),
-                    0 => find_exact_position(col, &mv),
-                    1 => find_largest_position(col, &mv),
-                    2 => None,
-                    _ => None,
-                };
-            } else if all_i32 {
-                let mut vals: Vec<i32> = values
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        Value::I32(x) => Some(x),
-                        _ => None,
-                    })
-                    .collect();
-                match sm {
-                    -1 => vals.reverse(),
-                    2 => vals.sort(),
-                    -2 => vals.sort_by(|a, b| b.cmp(a)),
-                    _ => {}
-                }
-                let col = &vals as &dyn Searchable;
-                pos_opt = match match_mode {
-                    -1 => find_smallest_position(col, &mv),
-                    0 => find_exact_position(col, &mv),
-                    1 => find_largest_position(col, &mv),
-                    2 => None,
-                    _ => None,
-                };
-            } else if mixed_f64_i32 {
-                let mut vals: Vec<f64> = values
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        Value::F64(x) => Some(x),
-                        Value::I32(x) => Some(x as f64),
-                        _ => None,
-                    })
-                    .collect();
-                match sm {
-                    -1 => vals.reverse(),
-                    2 => vals.sort_by(|a, b| a.total_cmp(b)),
-                    -2 => vals.sort_by(|a, b| b.total_cmp(a)),
-                    _ => {}
-                }
-                let col = &vals as &dyn Searchable;
-                pos_opt = match match_mode {
-                    -1 => find_smallest_position(col, &mv),
-                    0 => find_exact_position(col, &mv),
-                    1 => find_largest_position(col, &mv),
-                    2 => None,
-                    _ => None,
-                };
-            } else if contains_string {
-                let mut vals: Vec<String> = values
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        Value::F64(x) => Some(x.to_string()),
-                        Value::I32(x) => Some(x.to_string()),
-                        Value::String(s) => Some(s),
-                        _ => None,
-                    })
-                    .collect();
-                match sm {
-                    -1 => vals.reverse(),
-                    2 => vals.sort(),
-                    -2 => vals.sort_by(|a, b| b.cmp(a)),
-                    _ => {}
-                }
-                let col = &vals as &dyn Searchable;
-                pos_opt = match match_mode {
-                    -1 => find_smallest_position(col, &mv),
-                    0 => find_exact_position(col, &mv),
-                    1 => find_largest_position(col, &mv),
-                    2 => None,
-                    _ => None,
-                };
-            }
-
-            if let Some(pos0) = pos_opt {
-                return Ok(Value::I32((pos0 + 1) as i32));
-            }
-
-            return Err("#N/A MATCH: Position not found".into());
-        }
-
-        Err(format!(
-            "#N/A XMATCH: Search value {match_value} does not exist for table {}",
-            self.table_name
-        )
-        .into())
+        let cells = self.row_cells(column, row).await?;
+        match_in_row(match_value, cells, match_mode, search_mode, value_format)
+            .map(Value::I32)
+            .ok_or_else(|| {
+                format!(
+                    "#N/A XMATCH: Search value {match_value} does not exist for table {}",
+                    self.table_name
+                )
+                .into()
+            })
     }
 
     /// Filters table rows based on a condition (FILTER function).
@@ -2567,7 +2077,7 @@ impl CodcelTable for PostgreSQLTable {
                         PostgreSqlColumnType::Text => {
                             let v: Option<String> = row.try_get(idx)?;
                             row_vals.push(match v {
-                                Some(x) => Value::String(x),
+                                Some(x) => col.text(x),
                                 None => Value::OptionString(None),
                             });
                         }
@@ -2609,7 +2119,7 @@ impl CodcelTable for PostgreSQLTable {
                     )
                     .await
                 })
-                .buffer_unordered(10)
+                .buffered(10)
                 .collect()
                 .await;
 
@@ -2665,7 +2175,7 @@ impl CodcelTable for PostgreSQLTable {
         // Prepare list of selected columns to know how to map result types by name
         let selected_cols: Vec<String> = columns
             .split(',')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().trim_matches('"').to_string())
             .filter(|s| !s.is_empty())
             .collect();
 
@@ -2700,7 +2210,7 @@ impl CodcelTable for PostgreSQLTable {
                         PostgreSqlColumnType::Text => {
                             let v: Option<String> = row.try_get(idx)?;
                             row_vals.push(match v {
-                                Some(x) => Value::String(x),
+                                Some(x) => col.text(x),
                                 None => Value::OptionString(None),
                             });
                         }
@@ -2742,18 +2252,15 @@ impl CodcelTable for PostgreSQLTable {
                     )
                     .await
                 })
-                .buffer_unordered(10)
+                .buffered(10)
                 .collect()
                 .await;
 
             area.push(processed_row);
         }
 
-        if !area.is_empty() {
-            Ok(Value::AreaValue(area))
-        } else {
-            Err("ALL: No values found".into())
-        }
+        // A table can have no rows: it starts so, and rows are deleted.
+        Ok(Value::AreaValue(area))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2795,21 +2302,7 @@ impl CodcelTable for PostgreSQLTable {
 
         // Aggregate query: returns a single scalar value
         if let Some(ref agg) = modifiers.aggregate {
-            let select_expr = if matches!(agg, SqlAggregate::Count | SqlAggregate::CountA) {
-                "COUNT(*)".to_string()
-            } else {
-                // Filter to numeric columns only, matching Excel behavior of ignoring text
-                let numeric_cols: Vec<String> = selected_cols
-                    .iter()
-                    .filter(|col| column_types.get(*col).is_some_and(|ct| ct.is_numeric()))
-                    .map(|col| qident(col))
-                    .collect();
-                if numeric_cols.is_empty() {
-                    format!("{}({})", agg.sql_function(), qident(&selected_cols[0]))
-                } else {
-                    agg.build_aggregate_select(&numeric_cols)
-                }
-            };
+            let select_expr = aggregate_select(agg, &selected_cols, &column_types, true);
             let sql_query = format!(
                 "SELECT {} FROM {} WHERE {}",
                 select_expr, quoted_table, where_condition
@@ -2861,7 +2354,7 @@ impl CodcelTable for PostgreSQLTable {
                         PostgreSqlColumnType::Text => {
                             let v: Option<String> = row.try_get(idx)?;
                             row_vals.push(match v {
-                                Some(x) => Value::String(x),
+                                Some(x) => col.text(x),
                                 None => Value::OptionString(None),
                             });
                         }
@@ -2901,7 +2394,7 @@ impl CodcelTable for PostgreSQLTable {
                     )
                     .await
                 })
-                .buffer_unordered(10)
+                .buffered(10)
                 .collect()
                 .await;
 
@@ -2945,26 +2438,16 @@ impl CodcelTable for PostgreSQLTable {
 
         // Aggregate query
         if let Some(ref agg) = modifiers.aggregate {
-            let select_expr = if matches!(agg, SqlAggregate::Count | SqlAggregate::CountA) {
-                "COUNT(*)".to_string()
-            } else {
-                let column_types = self.get_abstract_column_types();
-                let numeric_cols: Vec<String> = selected_cols
-                    .iter()
-                    .filter(|col| column_types.get(*col).is_some_and(|ct| ct.is_numeric()))
-                    .map(|col| qident(col))
-                    .collect();
-                if numeric_cols.is_empty() {
-                    format!("{}({})", agg.sql_function(), qident(&selected_cols[0]))
-                } else {
-                    agg.build_aggregate_select(&numeric_cols)
-                }
-            };
+            let column_types = self.get_abstract_column_types();
+            let select_expr = aggregate_select(agg, &selected_cols, &column_types, false);
             let sql_query = format!("SELECT {} FROM {}", select_expr, quoted_table);
             let row: PgRow = sqlx::query(AssertSqlSafe(sql_query))
                 .fetch_one(&self.db)
                 .await?;
             let result: Option<f64> = row.try_get(0)?;
+            if let (None, Some(none)) = (result, agg.of_no_numbers()) {
+                return none;
+            }
             return Ok(Value::F64(result.unwrap_or(0.0)));
         }
 
@@ -3007,7 +2490,7 @@ impl CodcelTable for PostgreSQLTable {
                         PostgreSqlColumnType::Text => {
                             let v: Option<String> = row.try_get(idx)?;
                             row_vals.push(match v {
-                                Some(x) => Value::String(x),
+                                Some(x) => col.text(x),
                                 None => Value::OptionString(None),
                             });
                         }
@@ -3047,7 +2530,7 @@ impl CodcelTable for PostgreSQLTable {
                     )
                     .await
                 })
-                .buffer_unordered(10)
+                .buffered(10)
                 .collect()
                 .await;
 
@@ -3420,9 +2903,13 @@ async fn create_database(
     match pool.execute(AssertSqlSafe(create)).await {
         Ok(_) => Ok(()),
         Err(e) => {
-            // Check if error is "duplicate_database" (PostgreSQL error code 42P04)
+            // "duplicate_database" (42P04), or "unique_violation" (23505) when another connection
+            // is creating it at the same moment.
             if let Some(db_err) = e.as_database_error() {
-                if db_err.code().is_some_and(|c| c.as_ref() == "42P04") {
+                if db_err
+                    .code()
+                    .is_some_and(|c| matches!(c.as_ref(), "42P04" | "23505"))
+                {
                     // Database already exists, this is fine
                     return Ok(());
                 }
@@ -3464,6 +2951,7 @@ mod tests {
             column_name: name.to_string(),
             sql_type,
             nullable: false,
+            is_mixed: false,
         }
     }
 
