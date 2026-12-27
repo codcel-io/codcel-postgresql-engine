@@ -145,7 +145,9 @@ fn aggregate_select(
             .iter()
             .map(|column| match column_types.get(column) {
                 // A text cell without a value is stored as an empty text.
-                Some(ColumnType::Text) => format!("COUNT(NULLIF({}, ''))", qident(column)),
+                Some(column_type) if column_type.is_text() => {
+                    format!("COUNT(NULLIF({}, ''))", qident(column))
+                }
                 _ => format!("COUNT({})", qident(column)),
             })
             .collect::<Vec<_>>()
@@ -632,7 +634,10 @@ impl PostgreSQLTable {
         for col in &self.postgresql_columns {
             column_types.insert(
                 col.column_name.clone(),
-                pg_type_to_column_type(&col.sql_type),
+                match pg_type_to_column_type(&col.sql_type) {
+                    ColumnType::Text if col.is_only_text => ColumnType::OnlyText,
+                    column_type => column_type,
+                },
             );
         }
         column_types
@@ -881,6 +886,12 @@ impl PostgreSQLTable {
 
 #[async_trait]
 impl CodcelTable for PostgreSQLTable {
+    fn is_only_text(&self, column: &str) -> bool {
+        self.postgresql_columns
+            .iter()
+            .any(|info| info.is_only_text && info.column_name == column)
+    }
+
     /// Performs a vertical lookup (VLOOKUP) operation on the table.
     ///
     /// Searches for `lookup_value` in the `search_column_index` column and returns
@@ -2952,6 +2963,7 @@ mod tests {
             sql_type,
             nullable: false,
             is_mixed: false,
+            is_only_text: false,
         }
     }
 

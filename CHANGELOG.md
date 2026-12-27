@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- A column whose cells are all text is compared as text when the Parquet file marks it (field metadata
+  `codcel.text`): the text `"7"` is not equal to the number 7, and totals leave it out, as in Excel.
 - The numbers and booleans in a column of text are returned as what they are, when the
   Parquet file marks the column (field metadata `codcel.mixed`). They were text. `read_row` still gives the text.
 - A number or a boolean in a column of text is returned as what it is, not as text,

@@ -110,6 +110,7 @@ impl FromStr for PostgreSqlColumnType {
 /// * `sql_type` - The PostgreSQL data type for this column
 /// * `nullable` - Whether the column allows NULL values
 /// * `is_mixed` - Whether it is a column of text with numbers or booleans in it
+/// * `is_only_text` - Whether every cell is a text, also one that reads as a number
 #[derive(Debug, Clone)]
 pub struct PostgresSqlColumn {
     /// The name of the column as it appears in the PostgreSQL table.
@@ -121,10 +122,16 @@ pub struct PostgresSqlColumn {
     /// Whether this is a column of text with numbers or booleans in it, whose cells are returned as
     /// those.
     pub is_mixed: bool,
+    /// Whether every cell of the workbook's column is a text. A number is not equal to any, as in
+    /// Excel, and a total leaves them out.
+    pub is_only_text: bool,
 }
 
 /// The metadata of the field of such a column in the Parquet file (`MIXED_COLUMN` in codcel-common).
 const MIXED_COLUMN: &str = "codcel.mixed";
+
+/// The metadata of the field of a column of text alone (`TEXT_COLUMN` in codcel-common).
+const TEXT_COLUMN: &str = "codcel.text";
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Public API
@@ -329,6 +336,7 @@ fn get_postgresql_columns(
                     })?,
                 nullable: is_optional,
                 is_mixed: field.metadata().contains_key(MIXED_COLUMN),
+                is_only_text: field.metadata().contains_key(TEXT_COLUMN),
             })
         })
         .collect()
@@ -356,6 +364,7 @@ fn get_t_postgresql_columns(
                 sql_type: PostgreSqlColumnType::Text,
                 nullable: false,
                 is_mixed: false,
+                is_only_text: false,
             });
         } else {
             let name = column_names[idx - 1].clone();
@@ -365,6 +374,7 @@ fn get_t_postgresql_columns(
                 sql_type: col.sql_type,
                 nullable: is_optional,
                 is_mixed: col.is_mixed,
+                is_only_text: col.is_only_text,
             });
         }
     }
@@ -777,6 +787,7 @@ mod tests {
             sql_type,
             nullable,
             is_mixed: false,
+            is_only_text: false,
         }
     }
 
