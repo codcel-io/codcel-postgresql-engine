@@ -986,24 +986,34 @@ impl CodcelTable for PostgreSQLTable {
         let quoted_result_col = self.get_quoted_column_name(result_column_index);
         let quoted_search_col = self.get_quoted_column_name(search_column_index);
         let quoted_table = self.get_quoted_table_name();
+        let is_number = lookup_value.parse::<f64>().is_ok();
+        // Excel compares text without its case.
+        let is_text = self
+            .column_by_column_name(search_column_index)
+            .is_some_and(|column| matches!(column.sql_type, PostgreSqlColumnType::Text));
+        let (search_cell, lookup) = if is_text && !is_number {
+            (format!("UPPER({quoted_search_col})"), "UPPER($1)")
+        } else {
+            (quoted_search_col.clone(), "$1")
+        };
 
         // The first row that is equal, or the last of the nearest ones.
         let order = match (&self.row_number, range) {
             (Some(number), false) => number.clone(),
-            (Some(number), true) => format!("{quoted_search_col} DESC, {number} DESC"),
-            (None, _) => format!("{quoted_search_col} DESC"),
+            (Some(number), true) => format!("{search_cell} DESC, {number} DESC"),
+            (None, _) => format!("{search_cell} DESC"),
         };
 
         // Try to parse the lookup value as a number first
-        let sql_query = if lookup_value.parse::<f64>().is_ok() {
+        let sql_query = if is_number {
             format!(
                 "SELECT {} FROM {} WHERE CAST({} AS FLOAT) {} CAST($1 AS FLOAT) ORDER BY {} LIMIT 1",
                 quoted_result_col, quoted_table, quoted_search_col, operator, order
             )
         } else {
             format!(
-                "SELECT {} FROM {} WHERE {} {} $1 ORDER BY {} LIMIT 1",
-                quoted_result_col, quoted_table, quoted_search_col, operator, order
+                "SELECT {} FROM {} WHERE {} {} {} ORDER BY {} LIMIT 1",
+                quoted_result_col, quoted_table, search_cell, operator, lookup, order
             )
         };
 

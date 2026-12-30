@@ -220,6 +220,7 @@ async fn rows_keep_their_positions() {
     let none = TableFunctions::none();
     let row = |town: &str, amount| vec![Value::String(town.to_string()), Value::I32(amount)];
     assert_eq!(found(&table, "York").await, [1, 3, 1, 1, 3]);
+    assert_eq!(found(&table, "yORK").await, [1, 3, 1, 1, 3]);
 
     table
         .update_row("r1", row("York", 10), &none, &input, &format)

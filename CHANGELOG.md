@@ -20,6 +20,7 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 - `MATCH` and `XMATCH` give the right row number, `VLOOKUP`, `XLOOKUP` and `MATCH` find the first of
   several equal values, and `INDEX` by row number reads the right row. PostgreSQL can start to read a large
   table anywhere, and an updated row moves. Whole columns and filtered rows come in the table's order too.
+- `VLOOKUP` finds text whatever its case, as `MATCH` and `XLOOKUP` do.
 - A Parquet file is loaded in its order, and not all of it is held in memory. Parts of a large one
   were loaded in any order.
 - A table with 33 or more columns and 2,000 or more rows loads. It failed with "too many
