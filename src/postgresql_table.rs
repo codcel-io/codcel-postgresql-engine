@@ -23,7 +23,9 @@ use codcel_table_engine::table_constants::{
     X_MATCH_MODE_EXACT_NEXT_SMALLEST, X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_REVERSE,
 };
 use codcel_table_engine::table_functions::{mixed_cell, typed_cell, TableFunctions};
-use codcel_table_engine::value_totals::{can_total_by, totals_by_value_query, ConditionColumn};
+use codcel_table_engine::value_totals::{
+    can_total_by, totals_by_value_query, ConditionColumn, TOTAL_CELLS,
+};
 use futures::stream::{self, StreamExt};
 use log::debug;
 use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
@@ -2544,7 +2546,7 @@ impl CodcelTable for PostgreSQLTable {
             .await?;
         let mut totals = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut values = Vec::with_capacity(columns.len() + 3);
+            let mut values = Vec::with_capacity(columns.len() + TOTAL_CELLS);
             for (index, (cells, column)) in cells.iter().zip(&condition_columns).enumerate() {
                 let value = if column.column_type.is_numeric() {
                     row.try_get::<Option<f64>, _>(index)?.map(Value::F64)
@@ -2563,7 +2565,7 @@ impl CodcelTable for PostgreSQLTable {
                 .await;
                 values.push(value);
             }
-            for index in columns.len()..columns.len() + 3 {
+            for index in columns.len()..columns.len() + TOTAL_CELLS {
                 let number = row.try_get::<Option<f64>, _>(index)?;
                 values.push(number.map_or(Value::None, Value::F64));
             }
