@@ -23,6 +23,7 @@ use codcel_table_engine::table_constants::{
     X_MATCH_MODE_EXACT_NEXT_SMALLEST, X_MATCH_MODE_WILDCARD, X_SEARCH_MODE_REVERSE,
 };
 use codcel_table_engine::table_functions::{mixed_cell, typed_cell, TableFunctions};
+use codcel_table_engine::value_totals::totals_by_value_query;
 use futures::stream::{self, StreamExt};
 use log::debug;
 use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
@@ -2497,6 +2498,68 @@ impl CodcelTable for PostgreSQLTable {
         } else {
             Ok(Value::String(if_empty.to_string()))
         }
+    }
+
+    async fn totals_by_value(
+        &self,
+        column: &str,
+        total: Option<&str>,
+        condition: &Value,
+        table_functions: &TableFunctions,
+        input: &Input,
+        value_format: &ValueFormat,
+    ) -> Result<Option<Vec<Vec<Value>>>, Box<dyn Error + Send + Sync>> {
+        let column_types = self.get_abstract_column_types();
+        let is_numeric =
+            |column: &str| column_types.get(column).is_some_and(ColumnType::is_numeric);
+        let (Some(cells), Some(column_type)) =
+            (self.column_by_column_name(column), column_types.get(column))
+        else {
+            return Ok(None);
+        };
+        let is_known = column_type.is_numeric()
+            || column_type.is_text()
+            || matches!(column_type, ColumnType::Boolean);
+        // A cell of another type may be one to skip, or an error.
+        if !is_known || total.is_some_and(|total| !is_numeric(total)) {
+            return Ok(None);
+        }
+        let sql_query = totals_by_value_query(
+            &qident(column),
+            column_type,
+            total.map(qident).as_deref(),
+            self.get_quoted_table_name(),
+            condition,
+            value_format,
+        );
+        let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
+            .fetch_all(&self.db)
+            .await?;
+        let mut totals = Vec::with_capacity(rows.len());
+        for row in rows {
+            let value = if column_type.is_numeric() {
+                row.try_get::<Option<f64>, _>(0)?.map(Value::F64)
+            } else if column_type.is_text() {
+                row.try_get::<Option<String>, _>(0)?
+                    .map(|text| cells.text(text))
+            } else {
+                row.try_get::<Option<bool>, _>(0)?.map(Value::Bool)
+            };
+            let value = PostgreSQLTable::apply_table_functions_to_value(
+                value.unwrap_or(Value::None),
+                table_functions,
+                input,
+                value_format,
+            )
+            .await;
+            let number = |cell: Option<f64>| cell.map_or(Value::None, Value::F64);
+            totals.push(vec![
+                value,
+                number(row.try_get(1)?),
+                number(row.try_get(2)?),
+            ]);
+        }
+        Ok(Some(totals))
     }
 
     async fn select_all_with_modifiers(
