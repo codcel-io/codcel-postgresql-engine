@@ -9,6 +9,7 @@ use datafusion::arrow::array::*;
 use datafusion::arrow::datatypes::*;
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::prelude::*;
+use futures::StreamExt;
 use sqlx::{AssertSqlSafe, PgPool};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -260,13 +261,7 @@ async fn ensure_table_from_parquet_core(
     let first_part = parquet_part_path(parquet_file_path, 0);
 
     // 1) Does table already exist?
-    let regclass: Option<String> = sqlx::query_scalar("SELECT to_regclass($1)::text")
-        .bind(qualify_public_default(table_name))
-        .fetch_one(db)
-        .await
-        .context("checking table existence")?;
-
-    let table_missing = regclass.is_none();
+    let table_missing = !table_exists(table_name, db).await?;
 
     // 2) Read schema from first parquet part
     let schema = read_parquet_schema(&first_part)
@@ -280,35 +275,56 @@ async fn ensure_table_from_parquet_core(
         get_postgresql_columns(schema.as_ref(), optional_columns)?
     };
 
-    // 4) Create table if missing (uses IF NOT EXISTS to handle race conditions gracefully)
+    // 4) Create the table with its rows, or not at all: a table without its rows would count as
+    //    loaded the next time.
     if table_missing {
-        let create_sql = build_create_table_sql(table_name, &pg_cols, unique_columns)?;
-        sqlx::query(AssertSqlSafe(create_sql))
-            .execute(db)
+        let mut tx = db.begin().await.context("starting load transaction")?;
+        // Another process may be loading the same table. The lock ends with the transaction.
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+            .bind(quoted_table_name(table_name))
+            .execute(&mut *tx)
             .await
-            .context("creating table from parquet schema")?;
-
-        // 5) Optional inserts across parts: _xyz0, _xyz1, ...
-        if insert_rows {
-            let parts = collect_existing_parts(parquet_file_path);
-            if parts.is_empty() {
-                println!("⚠️ No parquet parts found for {}", parquet_file_path);
-            }
-            for part in parts {
-                let df = register_parquet_and_table(&part, "tbl_ins")
+            .context("waiting for the table")?;
+        if !table_exists(table_name, &mut *tx).await? {
+            let create_sql = build_create_table_sql(table_name, &pg_cols, unique_columns)?;
+            sqlx::query(AssertSqlSafe(create_sql))
+                .execute(&mut *tx)
+                .await
+                .context("creating table from parquet schema")?;
+            let numbered = !pg_cols.iter().any(|c| c.column_name == ROW_NUMBER);
+            if numbered {
+                sqlx::query(AssertSqlSafe(add_row_number_sql(table_name)))
+                    .execute(&mut *tx)
                     .await
-                    .with_context(|| format!("reading parquet for insert: {part}"))?;
-                if t_mode {
-                    let col_names = pg_cols
-                        .iter()
-                        .map(|c| c.column_name.clone())
-                        .collect::<Vec<_>>();
-                    insert_t_all_rows(df, table_name, db, &col_names).await?;
-                } else {
-                    insert_all_rows(df, table_name, db).await?;
+                    .context("adding the row numbers")?;
+            }
+
+            // 5) Optional inserts across parts: _xyz0, _xyz1, ...
+            if insert_rows {
+                let parts = collect_existing_parts(parquet_file_path);
+                if parts.is_empty() {
+                    println!("⚠️ No parquet parts found for {}", parquet_file_path);
+                }
+                for part in parts {
+                    let df = register_parquet_and_table(&part, "tbl_ins")
+                        .await
+                        .with_context(|| format!("reading parquet for insert: {part}"))?;
+                    insert_all_rows(df, table_name, &pg_cols, t_mode, &mut tx).await?;
+                }
+            }
+            if numbered {
+                // After the rows, which is faster than keeping it up to date for each of them.
+                let table = quoted_table_name(table_name);
+                let index = format!("CREATE UNIQUE INDEX ON {table} ({})", qident(ROW_NUMBER));
+                for sql in [index, format!("ANALYZE {table}")] {
+                    sqlx::query(AssertSqlSafe(sql))
+                        .execute(&mut *tx)
+                        .await
+                        .context("indexing the row numbers")?;
                 }
             }
         }
+        tx.commit().await.context("committing the table")?;
     }
 
     Ok(pg_cols)
@@ -405,6 +421,50 @@ fn pg_type_from_arrow(dtype: &DataType) -> &'static str {
 // — SQL helpers
 // ──────────────────────────────────────────────────────────────────────────────
 
+/// The column with the order of the rows. PostgreSQL keeps none: it can return the rows of a table in
+/// any order, and starts to read a large one anywhere. It numbers the rows as they are inserted, so
+/// those of the file come first, in the file's order, and the ones added later follow. The
+/// numbers have gaps once rows are deleted. Tables made before 0.2.2 do not have it.
+pub(crate) const ROW_NUMBER: &str = "codcel_row_number";
+
+fn add_row_number_sql(table_name: &str) -> String {
+    format!(
+        "ALTER TABLE {} ADD COLUMN {} BIGINT GENERATED BY DEFAULT AS IDENTITY",
+        quoted_table_name(table_name),
+        qident(ROW_NUMBER)
+    )
+}
+
+/// Whether the table has the column [`ROW_NUMBER`], filled by PostgreSQL.
+pub(crate) async fn has_row_numbers(table_name: &str, db: &PgPool) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+         AND attname = $2 AND attidentity <> '' AND NOT attisdropped)",
+    )
+    .bind(quoted_table_name(table_name))
+    .bind(ROW_NUMBER)
+    .fetch_one(db)
+    .await
+    .context("checking the row numbers")
+}
+
+async fn table_exists<'e>(
+    table_name: &str,
+    db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+) -> Result<bool> {
+    sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(quoted_table_name(table_name))
+        .fetch_one(db)
+        .await
+        .context("checking table existence")
+}
+
+/// The table's name for SQL, with its schema.
+fn quoted_table_name(table_name: &str) -> String {
+    let (schema, table) = table_name.split_once('.').unwrap_or(("public", table_name));
+    format!("{}.{}", qident(schema), qident(table))
+}
+
 fn build_create_table_sql(
     table_name: &str,
     columns: &[PostgresSqlColumn],
@@ -413,11 +473,6 @@ fn build_create_table_sql(
     if columns.is_empty() {
         bail!("Parquet file has no columns");
     }
-
-    let qualified = qualify_public_default(table_name);
-    let mut parts = qualified.splitn(2, '.');
-    let schema = parts.next().unwrap_or("public");
-    let table = parts.next().unwrap_or(qualified.as_str());
 
     let cols = columns
         .iter()
@@ -437,23 +492,14 @@ fn build_create_table_sql(
         .join(",\n  ");
 
     Ok(format!(
-        "CREATE TABLE IF NOT EXISTS {}.{} (\n  {}\n);",
-        qident(schema),
-        qident(table),
+        "CREATE TABLE IF NOT EXISTS {} (\n  {}\n);",
+        quoted_table_name(table_name),
         cols
     ))
 }
 
 fn qident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
-}
-
-fn qualify_public_default(name: &str) -> String {
-    if name.contains('.') {
-        name.to_string()
-    } else {
-        format!("public.{name}")
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -463,112 +509,57 @@ fn qualify_public_default(name: &str) -> String {
 /// Maximum rows per INSERT statement to avoid building massive SQL statements
 const INSERT_BATCH_SIZE: usize = 2000;
 
-async fn insert_all_rows(df: DataFrame, table_name: &str, db: &PgPool) -> Result<()> {
-    let batches = df.collect().await?;
+/// The most values PostgreSQL takes in one statement.
+const MAX_BOUND_VALUES: usize = 65_535;
 
-    // Use a single transaction for all batches to reduce overhead and ensure atomicity
-    let mut tx = db.begin().await.context("starting insert transaction")?;
-
-    for batch in batches {
-        let nrows = batch.num_rows();
-        if nrows == 0 {
-            continue;
-        }
-
-        let schema = batch.schema();
-        let col_names: Vec<String> = schema.fields().iter().map(|f| qident(f.name())).collect();
-        let insert_prefix = format!(
-            "INSERT INTO {} ({}) VALUES ",
-            qualify_public_default(table_name),
-            col_names.join(", ")
-        );
-
-        // Split into smaller chunks to avoid building massive SQL statements
-        for chunk_start in (0..nrows).step_by(INSERT_BATCH_SIZE) {
-            let chunk_end = (chunk_start + INSERT_BATCH_SIZE).min(nrows);
-
-            let mut qb = sqlx::QueryBuilder::new(&insert_prefix);
-
-            for r in chunk_start..chunk_end {
-                if r > chunk_start {
-                    qb.push(", ");
-                }
-                qb.push("(");
-                for c in 0..batch.num_columns() {
-                    if c > 0 {
-                        qb.push(", ");
-                    }
-                    bind_arrow_value(&mut qb, batch.column(c).as_ref(), r)?;
-                }
-                qb.push(")");
-            }
-
-            qb.build().execute(&mut *tx).await?;
-        }
-    }
-
-    tx.commit().await.context("committing insert transaction")?;
-
-    Ok(())
+/// The rows of one INSERT statement into a table with this many columns.
+fn rows_per_insert(columns: usize) -> usize {
+    (MAX_BOUND_VALUES / columns.max(1)).clamp(1, INSERT_BATCH_SIZE)
 }
 
-async fn insert_t_all_rows(
+/// Inserts the rows in their order in the file. With `t_mode` the first column gets a new id
+/// instead of the file's row number.
+async fn insert_all_rows(
     df: DataFrame,
     table_name: &str,
-    db: &PgPool,
-    col_names: &[String],
+    columns: &[PostgresSqlColumn],
+    t_mode: bool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<()> {
-    let batches = df.collect().await?;
-
-    // Use a single transaction for all batches to reduce overhead and ensure atomicity
-    let mut tx = db.begin().await.context("starting insert transaction")?;
-
+    let names: Vec<String> = columns.iter().map(|c| qident(&c.column_name)).collect();
     let insert_prefix = format!(
         "INSERT INTO {} ({}) VALUES ",
-        qualify_public_default(table_name),
-        col_names.join(", ")
+        quoted_table_name(table_name),
+        names.join(", ")
     );
+    let rows_per_insert = rows_per_insert(names.len());
 
-    for batch in batches {
-        let nrows = batch.num_rows();
-        if nrows == 0 {
-            continue;
-        }
-
-        // Pre-generate UUIDs for first column
-        let ids: Vec<String> = (0..nrows).map(|_| Uuid::new_v4().to_string()).collect();
-        debug_assert_eq!(ids.len(), nrows);
-
-        // Split into smaller chunks to avoid building massive SQL statements
-        for chunk_start in (0..nrows).step_by(INSERT_BATCH_SIZE) {
-            let chunk_end = (chunk_start + INSERT_BATCH_SIZE).min(nrows);
-
+    // Batch by batch, as a file can have more rows than fit in memory.
+    let mut batches = df.execute_stream().await?;
+    while let Some(batch) = batches.next().await {
+        let batch = batch?;
+        for chunk_start in (0..batch.num_rows()).step_by(rows_per_insert) {
+            let chunk_end = (chunk_start + rows_per_insert).min(batch.num_rows());
             let mut qb = sqlx::QueryBuilder::new(&insert_prefix);
 
-            for (i, id) in ids[chunk_start..chunk_end].iter().enumerate() {
-                if i > 0 {
-                    qb.push(", ");
+            for row in chunk_start..chunk_end {
+                qb.push(if row > chunk_start { ", (" } else { "(" });
+                for column in 0..batch.num_columns() {
+                    if column > 0 {
+                        qb.push(", ");
+                    }
+                    if t_mode && column == 0 {
+                        qb.push_bind(Uuid::new_v4().to_string());
+                    } else {
+                        bind_arrow_value(&mut qb, batch.column(column).as_ref(), row)?;
+                    }
                 }
-                qb.push("(");
-
-                // First logical column: generated UUID
-                qb.push_bind(id);
-
-                // Remaining columns map 1:1 to parquet columns [1..]
-                let row_idx = chunk_start + i;
-                for c in 1..batch.num_columns() {
-                    qb.push(", ");
-                    bind_arrow_value(&mut qb, batch.column(c).as_ref(), row_idx)?;
-                }
-
                 qb.push(")");
             }
 
-            qb.build().execute(&mut *tx).await?;
+            qb.build().execute(&mut **tx).await?;
         }
     }
-
-    tx.commit().await.context("committing insert transaction")?;
 
     Ok(())
 }
@@ -761,8 +752,9 @@ async fn read_parquet_schema(path: &str) -> Result<SchemaRef> {
     Ok(SchemaRef::from(df.schema().as_arrow().clone()))
 }
 
+/// The rows of a file, in its order: several partitions would be read at the same time.
 async fn register_parquet_and_table(path: &str, table_name: &str) -> Result<DataFrame> {
-    let ctx = SessionContext::new();
+    let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     ctx.register_parquet(table_name, path, Default::default())
         .await
         .with_context(|| format!("register_parquet({path})"))?;
@@ -1191,7 +1183,7 @@ mod tests {
         assert_eq!(err.to_string(), "Parquet file has no columns");
     }
 
-    // ── qident / qualify_public_default ───────────────────────────────────────
+    // ── names, rows of an insert ──────────────────────────────────────────────
 
     #[test]
     fn loader_qident_matches_the_table_module_copy() {
@@ -1204,19 +1196,21 @@ mod tests {
     }
 
     #[test]
-    fn qualify_public_default_adds_the_public_schema() {
-        assert_eq!(qualify_public_default("t"), "public.t");
+    fn a_table_is_in_the_public_schema_unless_it_names_one() {
+        assert_eq!(quoted_table_name("t"), "\"public\".\"t\"");
+        assert_eq!(quoted_table_name("s.t"), "\"s\".\"t\"");
+        assert_eq!(quoted_table_name("a.b.c"), "\"a\".\"b.c\"");
     }
 
     #[test]
-    fn qualify_public_default_leaves_qualified_names_alone() {
-        assert_eq!(qualify_public_default("s.t"), "s.t");
-        assert_eq!(qualify_public_default("a.b.c"), "a.b.c");
-    }
-
-    #[test]
-    fn qualify_public_default_on_empty_input() {
-        assert_eq!(qualify_public_default(""), "public.");
+    fn an_insert_has_no_more_values_than_postgresql_takes() {
+        for columns in [1, 2, 32, 33, 41, 100, 1_600, 70_000] {
+            let rows = rows_per_insert(columns);
+            assert!((1..=INSERT_BATCH_SIZE).contains(&rows), "{columns}");
+            assert!(rows == 1 || rows * columns <= MAX_BOUND_VALUES, "{columns}");
+        }
+        assert_eq!(rows_per_insert(32), 2_000);
+        assert_eq!(rows_per_insert(41), 1_598);
     }
 
     // ── parquet_part_path / collect_existing_parts ────────────────────────────

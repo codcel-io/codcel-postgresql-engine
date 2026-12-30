@@ -26,7 +26,10 @@ use datafusion::arrow::array::{ArrayRef, BooleanArray, Float64Array, Int32Array,
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::parquet::arrow::ArrowWriter;
+use datafusion::parquet::file::properties::WriterProperties;
+use sqlx::{AssertSqlSafe, Connection, PgConnection, Row};
 use std::collections::HashMap;
+use std::error::Error;
 use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -87,17 +90,37 @@ async fn quarters(name: &str) -> PostgreSQLTable {
 
 /// A new table in PostgreSQL. Its columns that may be blank are the optional ones.
 async fn load(name: &str, schema: Schema, columns: Vec<ArrayRef>) -> PostgreSQLTable {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let optional = schema.fields().iter().filter(|field| field.is_nullable());
     let optional = optional.map(|field| field.name().clone()).collect();
+    write_file(name, schema, columns);
+    open(name, optional).await.unwrap()
+}
+
+/// The table's name in the database: a new one in each run.
+fn table_name(name: &str) -> String {
+    format!("{name}_{}", std::process::id())
+}
+
+/// Writes the rows to a Parquet file, in groups that can be read at the same time.
+fn write_file(name: &str, schema: Schema, columns: Vec<ArrayRef>) {
     let schema = Arc::new(schema);
     let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
-    let name = format!("{name}_{}", std::process::id());
-    let path = directory.join(format!("{name}_xyz0.parquet"));
-    let mut writer = ArrowWriter::try_new(File::create(&path).unwrap(), schema, None).unwrap();
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let path = directory.join(format!("{}_xyz0.parquet", table_name(name)));
+    let groups = WriterProperties::builder().set_max_row_group_row_count(Some(20_000));
+    let file = File::create(&path).unwrap();
+    let mut writer = ArrowWriter::try_new(file, schema, Some(groups.build())).unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
-    let file = format!("{name}.parquet");
+}
+
+/// The table of a file written before, which is loaded if the database does not have it.
+async fn open(
+    name: &str,
+    optional: Vec<String>,
+) -> Result<PostgreSQLTable, Box<dyn Error + Send + Sync>> {
+    let file = format!("{}.parquet", table_name(name));
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let path = directory.join(&file).to_string_lossy().into_owned();
     PostgreSQLTable::init(
         path.clone(),
@@ -111,7 +134,228 @@ async fn load(name: &str, schema: Schema, columns: Vec<ArrayRef>) -> PostgreSQLT
         optional,
     )
     .await
-    .unwrap()
+}
+
+/// Runs a statement in the tests' database, and gives the first value of its first row.
+async fn sql(statement: String) -> Option<i64> {
+    let url = std::env::var("CODCEL_POSTGRESQL_URL").unwrap();
+    let mut connection = PgConnection::connect(&format!("{url}codcel_engine_test"))
+        .await
+        .unwrap();
+    let row = sqlx::query(AssertSqlSafe(statement))
+        .fetch_optional(&mut connection)
+        .await
+        .unwrap();
+    row.map(|row| row.get(0))
+}
+
+/// Rows `r1`, `r2`, ... with a town and the row's number as its amount.
+async fn towns(name: &str, towns: Vec<String>) -> PostgreSQLTable {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("town", DataType::Utf8, false),
+        Field::new("amount", DataType::Int32, false),
+    ]);
+    let rows = 1..=i32::try_from(towns.len()).unwrap();
+    let ids: Vec<String> = rows.clone().map(|row| format!("r{row}")).collect();
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(ids)),
+        Arc::new(StringArray::from(towns)),
+        Arc::new(Int32Array::from_iter_values(rows)),
+    ];
+    load(name, schema, columns).await
+}
+
+/// What each lookup finds for a town: MATCH, XMATCH from the last row, and the amount from an exact
+/// VLOOKUP, an XLOOKUP and an XLOOKUP from the last row. 0 for nothing.
+async fn found(table: &PostgreSQLTable, town: &str) -> [i32; 5] {
+    let format = ValueFormat::from_language("en-US");
+    let input = Input::new("test", format.clone());
+    let none = TableFunctions::none();
+    let x_lookup = |search| {
+        table.x_lookup(
+            town, "town", "amount", 0, None, None, search, &none, &input, &format,
+        )
+    };
+    let results = [
+        table.match_table(town, Some(0), "town", 0, &format).await,
+        table
+            .x_match(town, Some(0), Some(-1), "town", 0, &format)
+            .await,
+        table
+            .v_lookup(town, "amount", "town", Some(false), &none, &input, &format)
+            .await,
+        x_lookup(None).await,
+        x_lookup(Some(-1)).await,
+    ];
+    results.map(|result| match result {
+        Ok(Value::I32(number)) => number,
+        Ok(other) => panic!("{other:?}"),
+        Err(_) => 0,
+    })
+}
+
+/// The amounts of INDEX for each row, and those of the whole column.
+async fn amounts(table: &PostgreSQLTable, rows: i32) -> (Vec<Value>, Value) {
+    let format = ValueFormat::from_language("en-US");
+    let input = Input::new("test", format.clone());
+    let none = TableFunctions::none();
+    let mut cells = vec![];
+    for row in 1..=rows {
+        let cell = table.index(row, Some(3), &none, &input, &format).await;
+        cells.push(cell.unwrap());
+    }
+    let column = table.index(0, Some(3), &none, &input, &format).await;
+    (cells, column.unwrap())
+}
+
+/// PostgreSQL returns an updated row after the others, and a new one in the place of a deleted one.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn rows_keep_their_positions() {
+    let names = ["York", "Bath", "York", "Ely", "Bath"];
+    let table = towns("positions", names.map(String::from).to_vec()).await;
+    let format = ValueFormat::from_language("en-US");
+    let input = Input::new("test", format.clone());
+    let none = TableFunctions::none();
+    let row = |town: &str, amount| vec![Value::String(town.to_string()), Value::I32(amount)];
+    assert_eq!(found(&table, "York").await, [1, 3, 1, 1, 3]);
+
+    table
+        .update_row("r1", row("York", 10), &none, &input, &format)
+        .await
+        .unwrap();
+    assert_eq!(found(&table, "York").await, [1, 3, 10, 10, 3]);
+    assert_eq!(found(&table, "Bath").await, [2, 5, 2, 2, 5]);
+
+    table
+        .delete_row("r2", &none, &input, &format)
+        .await
+        .unwrap();
+    sql(format!("VACUUM \"{}\"", table_name("positions"))).await;
+    table
+        .add_row(row("Ely", 60), &none, &input, &format)
+        .await
+        .unwrap();
+    assert_eq!(found(&table, "York").await, [1, 2, 10, 10, 3]);
+    assert_eq!(found(&table, "Bath").await, [4, 4, 5, 5, 5]);
+    assert_eq!(found(&table, "Ely").await, [3, 5, 4, 4, 60]);
+    let expected = [10, 3, 4, 5, 60].map(Value::I32).to_vec();
+    assert_eq!(
+        amounts(&table, 5).await,
+        (expected.clone(), Value::VecValue(expected))
+    );
+    let all = table.select_all("town, amount", &none, &input, &format);
+    let expected = [
+        ("York", 10),
+        ("York", 3),
+        ("Ely", 4),
+        ("Bath", 5),
+        ("Ely", 60),
+    ];
+    let expected = expected.map(|(town, amount)| row(town, amount)).to_vec();
+    assert_eq!(all.await.unwrap(), Value::AreaValue(expected));
+}
+
+/// A large file is read in parts, and a large table from anywhere, unless they are told not to.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn a_large_table_keeps_the_order_of_its_file() {
+    let mut names: Vec<String> = (0..300_000_u64)
+        .map(|row| {
+            format!(
+                "{:064x}",
+                u128::from(row).wrapping_mul(0x9e37_79b9_7f4a_7c15_f39c)
+            )
+        })
+        .collect();
+    names[150_000] = "York".to_string();
+    names[290_000] = "York".to_string();
+    names[200_000] = "Ely".to_string();
+    let table = towns("large", names).await;
+    for _ in 0..3 {
+        let york = [150_001, 290_001, 150_001, 150_001, 290_001];
+        assert_eq!(found(&table, "York").await, york);
+        assert_eq!(found(&table, "Ely").await, [200_001; 5]);
+    }
+}
+
+/// PostgreSQL takes no more than 65,535 values in one statement.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn a_table_can_have_many_columns_and_rows() {
+    let mut fields = vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("town", DataType::Utf8, false),
+    ];
+    let texts = |prefix: &str| (1..=3_000).map(|row| format!("{prefix}{row}")).collect();
+    let texts = |prefix: &str| -> ArrayRef {
+        let texts: Vec<String> = texts(prefix);
+        Arc::new(StringArray::from(texts))
+    };
+    let mut columns = vec![texts("r"), texts("t")];
+    for column in 1..=38 {
+        fields.push(Field::new(format!("c_{column}"), DataType::Utf8, false));
+        columns.push(texts("x"));
+    }
+    fields.push(Field::new("amount", DataType::Int32, false));
+    columns.push(Arc::new(Int32Array::from_iter_values(1..=3_000)));
+    let table = load("wide", Schema::new(fields), columns).await;
+    assert_eq!(found(&table, "t3000").await, [3_000; 5]);
+}
+
+/// A table without its rows would count as loaded the next time.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn a_load_that_fails_leaves_no_table() {
+    let schema = Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new("town", DataType::Utf8, false),
+        Field::new("amount", DataType::Int32, true),
+    ]);
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(StringArray::from(vec!["r1", "r2"])),
+        Arc::new(StringArray::from(vec!["Bath", "York"])),
+        Arc::new(Int32Array::from(vec![None, Some(2)])),
+    ];
+    write_file("fails", schema, columns);
+    // The blank cell is in a column that has to have a value.
+    assert!(open("fails", vec![]).await.is_err());
+    let table = open("fails", vec!["amount".to_string()]).await.unwrap();
+    assert_eq!(found(&table, "York").await, [2; 5]);
+}
+
+/// Several servers can start at the same time, on a database without the table.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn a_table_is_loaded_once() {
+    drop(towns("once", vec!["York".to_string(); 5_000]).await);
+    sql(format!("DROP TABLE \"{}\"", table_name("once"))).await;
+    let tables = futures::future::join_all((0..4).map(|_| open("once", vec![]))).await;
+    assert!(tables.iter().all(Result::is_ok));
+    let rows = sql(format!("SELECT COUNT(*) FROM \"{}\"", table_name("once"))).await;
+    assert_eq!(rows, Some(5_000));
+}
+
+/// A table made by an earlier version has no row numbers, and is used as it is.
+#[tokio::test]
+#[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
+async fn a_table_without_row_numbers_still_works() {
+    let names = ["York", "Bath", "York", "Ely"];
+    drop(towns("earlier", names.map(String::from).to_vec()).await);
+    let table = table_name("earlier");
+    sql(format!(
+        "ALTER TABLE \"{table}\" DROP COLUMN codcel_row_number"
+    ))
+    .await;
+    let table = open("earlier", vec![]).await.unwrap();
+    assert_eq!(found(&table, "Bath").await, [2; 5]);
+    assert_eq!(found(&table, "Ely").await, [4; 5]);
+    let expected = [1, 2, 3, 4].map(Value::I32).to_vec();
+    assert_eq!(
+        amounts(&table, 4).await,
+        (expected.clone(), Value::VecValue(expected))
+    );
 }
 
 #[tokio::test]

@@ -5,7 +5,8 @@
 // See LICENSE-MIT and LICENSE-APACHE in the project root.
 
 use crate::postgresql_table_loader::{
-    ensure_t_table_from_parquet, ensure_table_from_parquet, PostgreSqlColumnType, PostgresSqlColumn,
+    ensure_t_table_from_parquet, ensure_table_from_parquet, has_row_numbers, PostgreSqlColumnType,
+    PostgresSqlColumn, ROW_NUMBER,
 };
 use async_trait::async_trait;
 use codcel_calculation_engine::input::Input;
@@ -338,6 +339,9 @@ pub struct PostgreSQLTable {
     quoted_column_names: Vec<String>,
     /// Pre-built SQL query templates for frequently-used operations.
     query_templates: PreparedQueryTemplates,
+    /// The quoted name of the column that numbers the rows. A table made before 0.2.2 has none: its
+    /// rows come as PostgreSQL returns them.
+    row_number: Option<String>,
 }
 
 impl PostgreSQLTable {
@@ -465,6 +469,16 @@ impl PostgreSQLTable {
             .acquire_timeout(Duration::from_secs(5))
             .idle_timeout(Duration::from_secs(600))
             .max_lifetime(Duration::from_secs(1800))
+            // Without row numbers, a large table is at least read from its start each time.
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    let set = sqlx::query("SET synchronize_seqscans = off");
+                    if let Err(error) = set.execute(connection).await {
+                        debug!("The server does not take synchronize_seqscans: {error}");
+                    }
+                    Ok(())
+                })
+            })
             .connect(&db_url)
             .await?;
 
@@ -492,6 +506,10 @@ impl PostgreSQLTable {
             .await?
         };
 
+        let row_number = has_row_numbers(&table_name, &db)
+            .await?
+            .then(|| qident(ROW_NUMBER));
+
         let column_cache = Self::build_column_cache(&postgresql_columns);
         let quoted_table_name = qident(&table_name);
         let quoted_column_names = Self::build_quoted_column_names(&postgresql_columns);
@@ -510,6 +528,7 @@ impl PostgreSQLTable {
             quoted_table_name,
             quoted_column_names,
             query_templates,
+            row_number,
         };
 
         Ok(postgresql_table)
@@ -744,6 +763,35 @@ impl PostgreSQLTable {
         Ok(args)
     }
 
+    /// The `ORDER BY` that gives the rows in the table's order.
+    fn in_row_order(&self) -> String {
+        self.row_number
+            .as_ref()
+            .map_or_else(String::new, |number| format!(" ORDER BY {number}"))
+    }
+
+    /// The `ORDER BY` of `modifiers`, in the table's order where that leaves rows equal.
+    fn with_row_order(&self, order_clause: String, modifiers: &SqlModifiers) -> String {
+        match &self.row_number {
+            // The rows of a DISTINCT are not single rows of the table.
+            Some(number) if !modifiers.distinct => {
+                if order_clause.is_empty() {
+                    self.in_row_order()
+                } else {
+                    format!("{order_clause}, {number}")
+                }
+            }
+            _ => order_clause,
+        }
+    }
+
+    /// The query for the position in the table (from 1) of the first row that `condition` and `order`
+    /// give. The row numbers have gaps, so the rows up to it are counted.
+    fn position_query(&self, number: &str, condition: &str, order: &str) -> String {
+        let table = self.get_quoted_table_name();
+        format!("SELECT (SELECT COUNT(*) FROM {table} AS counted WHERE counted.{number} <= found.{number}) FROM (SELECT {number} FROM {table} WHERE {condition} ORDER BY {order} LIMIT 1) AS found")
+    }
+
     /// The query for the row an XLOOKUP or XMATCH finds in a column, reading `select` from it: the
     /// first match, or the last when searching last to first. `None` when nothing can match.
     fn search_query(
@@ -775,8 +823,14 @@ impl PostgreSQLTable {
         } else {
             "ASC"
         };
-        Ok(condition.map(|condition| {
-            format!("SELECT {select} FROM (SELECT ROW_NUMBER() OVER () AS {ROW_POSITION}, * FROM {table}) AS numbered WHERE {condition} ORDER BY {ROW_POSITION} {order} LIMIT 1")
+        Ok(condition.map(|condition| match &self.row_number {
+            Some(number) if select == ROW_POSITION => {
+                self.position_query(number, &condition, &format!("{number} {order}"))
+            }
+            Some(number) => format!(
+                "SELECT {select} FROM {table} WHERE {condition} ORDER BY {number} {order} LIMIT 1"
+            ),
+            None => format!("SELECT {select} FROM (SELECT ROW_NUMBER() OVER () AS {ROW_POSITION}, * FROM {table}) AS numbered WHERE {condition} ORDER BY {ROW_POSITION} {order} LIMIT 1"),
         }))
     }
 
@@ -795,9 +849,10 @@ impl PostgreSQLTable {
             .count()
             .max(1);
         let sql_query = format!(
-            "SELECT {} FROM {} LIMIT 1 OFFSET $1",
+            "SELECT {} FROM {}{} LIMIT 1 OFFSET $1",
             quote_columns(&names[..in_table].join(",")),
-            self.get_quoted_table_name()
+            self.get_quoted_table_name(),
+            self.in_row_order()
         );
         let found = sqlx::query(AssertSqlSafe(sql_query))
             .bind(i64::from(row.saturating_sub(1)))
@@ -926,21 +981,29 @@ impl CodcelTable for PostgreSQLTable {
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        let operator = if range.unwrap_or(true) { "<=" } else { "=" };
+        let range = range.unwrap_or(true);
+        let operator = if range { "<=" } else { "=" };
         let quoted_result_col = self.get_quoted_column_name(result_column_index);
         let quoted_search_col = self.get_quoted_column_name(search_column_index);
         let quoted_table = self.get_quoted_table_name();
 
+        // The first row that is equal, or the last of the nearest ones.
+        let order = match (&self.row_number, range) {
+            (Some(number), false) => number.clone(),
+            (Some(number), true) => format!("{quoted_search_col} DESC, {number} DESC"),
+            (None, _) => format!("{quoted_search_col} DESC"),
+        };
+
         // Try to parse the lookup value as a number first
         let sql_query = if lookup_value.parse::<f64>().is_ok() {
             format!(
-                "SELECT {} FROM {} WHERE CAST({} AS FLOAT) {} CAST($1 AS FLOAT) ORDER BY {} DESC LIMIT 1",
-                quoted_result_col, quoted_table, quoted_search_col, operator, quoted_search_col
+                "SELECT {} FROM {} WHERE CAST({} AS FLOAT) {} CAST($1 AS FLOAT) ORDER BY {} LIMIT 1",
+                quoted_result_col, quoted_table, quoted_search_col, operator, order
             )
         } else {
             format!(
-                "SELECT {} FROM {} WHERE {} {} $1 ORDER BY {} DESC LIMIT 1",
-                quoted_result_col, quoted_table, quoted_search_col, operator, quoted_search_col
+                "SELECT {} FROM {} WHERE {} {} $1 ORDER BY {} LIMIT 1",
+                quoted_result_col, quoted_table, quoted_search_col, operator, order
             )
         };
 
@@ -1057,27 +1120,23 @@ impl CodcelTable for PostgreSQLTable {
                 ),
             };
 
-            // Use a derived row number (rn) to emulate Parquet's c0
-            let quoted_table = self.get_quoted_table_name();
-            let base_sql = format!(
-                "WITH s AS (SELECT ROW_NUMBER() OVER () AS rn, * FROM {tbl}) SELECT rn FROM s WHERE {lhs} {op} {rhs}",
-                tbl = quoted_table,
-                lhs = lhs,
-                op = op,
-                rhs = rhs
-            );
-
-            let sql_query = if match_type == 0 {
-                format!("{base} LIMIT 1", base = base_sql)
+            let condition = format!("{lhs} {op} {rhs}");
+            let number = self.row_number.as_deref().unwrap_or("rn");
+            // Of equal cells Excel gives the last, but for match type -1 the first one that is
+            // the value itself, as an exact match does.
+            let order = match match_type {
+                0 => number.to_string(),
+                -1 => format!("{order_col} {dir}, CASE WHEN {lhs} = {rhs} THEN {number} ELSE -{number} END ASC"),
+                _ => format!("{order_col} {dir}, {number} DESC"),
+            };
+            let sql_query = if self.row_number.is_some() {
+                self.position_query(number, &condition, &order)
             } else {
-                // Of equal cells Excel gives the last, but for match type -1 the first one that is
-                // the value itself.
-                let tie = if match_type == -1 {
-                    format!("CASE WHEN {lhs} = {rhs} THEN rn ELSE -rn END ASC")
-                } else {
-                    "rn DESC".to_string()
-                };
-                format!("{base_sql} ORDER BY {order_col} {dir}, {tie} LIMIT 1")
+                // Use a derived row number (rn) to emulate Parquet's c0
+                format!(
+                    "WITH s AS (SELECT ROW_NUMBER() OVER () AS rn, * FROM {}) SELECT rn FROM s WHERE {condition} ORDER BY {order} LIMIT 1",
+                    self.get_quoted_table_name()
+                )
             };
 
             let row_opt: Option<i64> = sqlx::query_scalar(AssertSqlSafe(sql_query))
@@ -1146,8 +1205,7 @@ impl CodcelTable for PostgreSQLTable {
         input: &Input,
         value_format: &ValueFormat,
     ) -> Result<Value, Box<dyn Error + Send + Sync>> {
-        // In Postgres there is no physical c0 row-number column. We emulate it with
-        // ROW_NUMBER() OVER () as rn when we need to address rows by index.
+        // A row is found by its position in the table's order (`in_row_order`).
         let col_idx = column.unwrap_or(-1);
 
         // Helper: obtain the list of "data" columns to mirror Parquet's generate_column_string()
@@ -1200,9 +1258,10 @@ impl CodcelTable for PostgreSQLTable {
                 let col_name = &data_cols[(col_idx - 1) as usize];
                 let quoted_col = self.get_quoted_column_name(col_name);
                 let sql_query = format!(
-                    "SELECT {col} FROM {tbl}",
+                    "SELECT {col} FROM {tbl}{order}",
                     col = quoted_col,
-                    tbl = quoted_table
+                    tbl = quoted_table,
+                    order = self.in_row_order()
                 );
                 let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
                     .fetch_all(&self.db)
@@ -1287,9 +1346,10 @@ impl CodcelTable for PostgreSQLTable {
                     return Err("Index: No columns available".into());
                 }
                 let sql_query = format!(
-                    "SELECT {cols} FROM {tbl}",
+                    "SELECT {cols} FROM {tbl}{order}",
                     cols = all_cols_str,
-                    tbl = quoted_table
+                    tbl = quoted_table,
+                    order = self.in_row_order()
                 );
                 let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
                     .fetch_all(&self.db)
@@ -1379,9 +1439,10 @@ impl CodcelTable for PostgreSQLTable {
                     return Err("Index: No columns available".into());
                 }
                 let sql_query = format!(
-                    "SELECT {cols} FROM {tbl} LIMIT 1 OFFSET $1",
+                    "SELECT {cols} FROM {tbl}{order} LIMIT 1 OFFSET $1",
                     cols = all_cols_str,
-                    tbl = quoted_table
+                    tbl = quoted_table,
+                    order = self.in_row_order()
                 );
                 if let Some(rowv) = sqlx::query(AssertSqlSafe(sql_query))
                     .bind(row - 1) // Convert 1-based row to 0-based offset
@@ -1476,9 +1537,10 @@ impl CodcelTable for PostgreSQLTable {
                 let col_name = &data_cols[(col_idx - 1) as usize];
                 let quoted_col = self.get_quoted_column_name(col_name);
                 let sql_query = format!(
-                    "SELECT {col} FROM {tbl} LIMIT 1 OFFSET $1",
+                    "SELECT {col} FROM {tbl}{order} LIMIT 1 OFFSET $1",
                     col = quoted_col,
-                    tbl = quoted_table
+                    tbl = quoted_table,
+                    order = self.in_row_order()
                 );
                 if let Some(rowv) = sqlx::query(AssertSqlSafe(sql_query))
                     .bind(row - 1) // Convert 1-based row to 0-based offset
@@ -1511,9 +1573,10 @@ impl CodcelTable for PostgreSQLTable {
                     return Err("Index: No columns available".into());
                 }
                 let sql_query = format!(
-                    "SELECT {cols} FROM {tbl} LIMIT 1 OFFSET $1",
+                    "SELECT {cols} FROM {tbl}{order} LIMIT 1 OFFSET $1",
                     cols = all_cols_str,
-                    tbl = quoted_table
+                    tbl = quoted_table,
+                    order = self.in_row_order()
                 );
                 if let Some(rowv) = sqlx::query(AssertSqlSafe(sql_query))
                     .bind(row - 1) // Convert 1-based row to 0-based offset
@@ -1834,8 +1897,9 @@ impl CodcelTable for PostgreSQLTable {
                     .ok_or("#N/A XLOOKUP: Position not found")?
                     .trim();
                 let sql_query = format!(
-                    "SELECT {} FROM (SELECT ROW_NUMBER() OVER () AS {ROW_POSITION}, * FROM {}) AS numbered WHERE {ROW_POSITION} <> $1 ORDER BY {ROW_POSITION}",
+                    "SELECT {} FROM (SELECT ROW_NUMBER() OVER ({}) AS {ROW_POSITION}, * FROM {}) AS numbered WHERE {ROW_POSITION} <> $1 ORDER BY {ROW_POSITION}",
                     self.get_quoted_column_name(column),
+                    self.in_row_order().trim_start(),
                     self.get_quoted_table_name()
                 );
                 let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
@@ -2042,8 +2106,9 @@ impl CodcelTable for PostgreSQLTable {
         let quoted_table = self.get_quoted_table_name();
 
         let where_condition = condition.condition(&column_types, value_format)?;
+        let order = self.in_row_order();
         let sql_query =
-            format!("SELECT {quoted_columns} FROM {quoted_table} WHERE {where_condition}");
+            format!("SELECT {quoted_columns} FROM {quoted_table} WHERE {where_condition}{order}");
 
         // Execute query and collect all rows
         let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
@@ -2176,7 +2241,8 @@ impl CodcelTable for PostgreSQLTable {
         // Build and execute a simple SELECT without WHERE, similar to ParquetTable::select_all
         // Note: columns are expected to be pre-quoted by caller
         let quoted_table = self.get_quoted_table_name();
-        let sql_query = format!("SELECT {columns} FROM {quoted_table}");
+        let order = self.in_row_order();
+        let sql_query = format!("SELECT {columns} FROM {quoted_table}{order}");
 
         // Execute query and collect all rows
         let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
@@ -2327,6 +2393,7 @@ impl CodcelTable for PostgreSQLTable {
 
         // Non-aggregate query with modifiers (DISTINCT, ORDER BY, LIMIT)
         let quoted_columns = quote_columns(columns);
+        let order_clause = self.with_row_order(order_clause, modifiers);
         let sql_query = format!(
             "SELECT {select_prefix}{quoted_columns} FROM {quoted_table} WHERE {where_condition}{order_clause}{limit_clause}"
         );
@@ -2463,6 +2530,7 @@ impl CodcelTable for PostgreSQLTable {
         }
 
         let quoted_columns = quote_columns(columns);
+        let order_clause = self.with_row_order(order_clause, modifiers);
         let sql_query = format!(
             "SELECT {select_prefix}{quoted_columns} FROM {quoted_table}{order_clause}{limit_clause}"
         );

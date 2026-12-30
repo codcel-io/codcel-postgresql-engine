@@ -7,8 +7,25 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ## 0.2.2 (unreleased)
 
+### Changed
+
+- A table that the engine makes has one more column, `codcel_row_number`, with an index. PostgreSQL
+  fills it in: rows of the file come first, in the file's order, then rows added later. The engine
+  never returns it. A table made by an earlier version keeps working without it, and its rows have no
+  fixed order, as before. Drop the table to have it made again from its Parquet file: rows added or
+  changed in the database are lost.
+
 ### Fixed
 
+- `MATCH` and `XMATCH` give the right row number, `VLOOKUP`, `XLOOKUP` and `MATCH` find the first of
+  several equal values, and `INDEX` by row number reads the right row. PostgreSQL can start to read a large
+  table anywhere, and an updated row moves. Whole columns and filtered rows come in the table's order too.
+- A Parquet file is loaded in its order, and not all of it is held in memory. Parts of a large one
+  were loaded in any order.
+- A table with 33 or more columns and 2,000 or more rows loads. It failed with "too many
+  arguments for query".
+- A load that fails leaves no table. An empty one was left, which counted as loaded the next time.
+  Several servers that start at the same time load a table once.
 - A column whose cells are all text is compared as text when the Parquet file marks it (field metadata
   `codcel.text`): the text `"7"` is not equal to the number 7, and totals leave it out, as in Excel.
 - The numbers and booleans in a column of text are returned as what they are, when the
