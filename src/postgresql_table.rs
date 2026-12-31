@@ -1204,7 +1204,7 @@ impl CodcelTable for PostgreSQLTable {
     ///
     /// Depending on the arguments:
     /// - `Value::AreaValue` for entire table
-    /// - `Value::VecValue` for entire row or column
+    /// - `Value::VecValue` for entire row without a column, `Value::AreaValue` for column 0 and for entire column
     /// - Single `Value` for a specific cell
     ///
     /// # Errors
@@ -1257,7 +1257,7 @@ impl CodcelTable for PostgreSQLTable {
                 .await;
         }
 
-        // Case 2: Row == 0 (return an entire column as a vector, or all cells as a flat vector)
+        // Case 2: Row == 0 (return an entire column, or all cells as a flat vector)
         if row == 0 {
             if col_idx != -1 {
                 // Return a single column by 1-based index
@@ -1351,7 +1351,10 @@ impl CodcelTable for PostgreSQLTable {
                 }
 
                 if !out.is_empty() {
-                    return Ok(Value::VecValue(out));
+                    // Not a list, which functions such as TAKE read as one row.
+                    return Ok(Value::AreaValue(
+                        out.into_iter().map(|cell| vec![cell]).collect(),
+                    ));
                 }
             } else {
                 // Return all cells as a flat vector (column-major), similar to Parquet's sql_query_responses
@@ -1536,7 +1539,7 @@ impl CodcelTable for PostgreSQLTable {
                         .buffered(10)
                         .collect()
                         .await;
-                    return Ok(Value::VecValue(row_vals));
+                    return Ok(Value::AreaValue(vec![row_vals]));
                 }
             } else {
                 // Single cell: given (row, column) using OFFSET/LIMIT (more efficient than ROW_NUMBER CTE)

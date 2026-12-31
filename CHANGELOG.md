@@ -17,6 +17,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- `INDEX` of a whole column (row 0) gives a column, and of a whole row (column 0) a row. Both were lists, which
+  `TAKE`, `ROWS` and `HSTACK` read as one row and calculations with a range as a column.
 - `MATCH` and `XMATCH` give the right row number, `VLOOKUP`, `XLOOKUP` and `MATCH` find the first of
   several equal values, and `INDEX` by row number reads the right row. PostgreSQL can start to read a large
   table anywhere, and an updated row moves. Whole columns and filtered rows come in the table's order too.

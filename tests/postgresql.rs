@@ -199,6 +199,10 @@ async fn found(table: &PostgreSQLTable, town: &str) -> [i32; 5] {
     })
 }
 
+fn column_of(cells: Vec<Value>) -> Value {
+    Value::AreaValue(cells.into_iter().map(|cell| vec![cell]).collect())
+}
+
 /// The amounts of INDEX for each row, and those of the whole column.
 async fn amounts(table: &PostgreSQLTable, rows: i32) -> (Vec<Value>, Value) {
     let format = ValueFormat::from_language("en-US");
@@ -248,7 +252,7 @@ async fn rows_keep_their_positions() {
     let expected = [10, 3, 4, 5, 60].map(Value::I32).to_vec();
     assert_eq!(
         amounts(&table, 5).await,
-        (expected.clone(), Value::VecValue(expected))
+        (expected.clone(), column_of(expected))
     );
     let all = table.select_all("town, amount", &none, &input, &format);
     let expected = [
@@ -359,7 +363,7 @@ async fn a_table_without_row_numbers_still_works() {
     let expected = [1, 2, 3, 4].map(Value::I32).to_vec();
     assert_eq!(
         amounts(&table, 4).await,
-        (expected.clone(), Value::VecValue(expected))
+        (expected.clone(), column_of(expected))
     );
 }
 
