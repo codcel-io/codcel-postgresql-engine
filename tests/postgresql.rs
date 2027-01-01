@@ -63,7 +63,7 @@ async fn table(name: &str) -> PostgreSQLTable {
     load(name, schema, columns).await
 }
 
-/// The table `Data` of codcel-tests/crud-rows, and two rows of its table `Stock`.
+/// The table `Data` of crud-rows, and two rows of its table `Stock`.
 ///
 /// | name | q_1 | q_2     | q_3 | q_4 | note    |
 /// |------|-----|---------|-----|-----|---------|
@@ -454,7 +454,7 @@ async fn x_lookup_and_x_match_find_what_excel_finds() {
     assert_eq!(row, Value::VecValue(expected));
 }
 
-/// Excel's results: codcel-tests/crud-rows/saved.tsv.
+/// Excel's results: crud-rows/saved.tsv.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
 async fn lookups_along_a_row_find_what_excel_finds() {
@@ -590,7 +590,7 @@ fn assert_near(found: &Value, expected: f64, case: &str) {
     assert!(near, "{case}: {found:?}, not {expected}");
 }
 
-/// An exact MATCH takes wildcards. Excel's results: codcel-tests/crud-rows/saved.tsv.
+/// An exact MATCH takes wildcards. Excel's results: crud-rows/saved.tsv.
 #[tokio::test]
 #[ignore = "needs a PostgreSQL server and CODCEL_POSTGRESQL_URL"]
 async fn match_finds_wildcards() {

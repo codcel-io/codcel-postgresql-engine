@@ -223,21 +223,16 @@ impl PostgresSqlColumn {
 const NUMBER_PATTERN: &str = r"^\s*[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\s*$";
 
 /// Build SQL clause fragments from SqlModifiers.
-/// Returns (select_prefix, order_clause, limit_clause).
-/// - `select_prefix`: "DISTINCT " or "" (aggregates handled separately)
+/// Returns (order_clause, limit_clause). SORT and UNIQUE are not in the query: see
+/// [`SqlModifiers::arranged`].
 /// - `order_clause`: " ORDER BY ..." or ""
 /// - `limit_clause`: " LIMIT ... OFFSET ..." or ""
-fn build_modifier_clauses(
-    modifiers: &SqlModifiers,
-    col_list: &[String],
-) -> (String, String, String) {
-    let select_prefix = if modifiers.distinct {
-        "DISTINCT ".to_string()
-    } else {
-        String::new()
-    };
-
-    let order_clause = if let Some(ref order) = modifiers.order_by {
+fn build_modifier_clauses(modifiers: &SqlModifiers, col_list: &[String]) -> (String, String) {
+    let order = modifiers
+        .order_by
+        .as_ref()
+        .filter(|_| modifiers.sorts_in_query());
+    let order_clause = if let Some(order) = order {
         let parts: Vec<String> = order
             .iter()
             .map(|(idx, desc)| {
@@ -246,7 +241,8 @@ fn build_modifier_clauses(
                 } else {
                     qident(&col_list[0])
                 };
-                format!("{} {}", col, if *desc { "DESC" } else { "ASC" })
+                // Blank cells are last either way.
+                format!("{} {} NULLS LAST", col, if *desc { "DESC" } else { "ASC" })
             })
             .collect();
         format!(" ORDER BY {}", parts.join(", "))
@@ -254,13 +250,16 @@ fn build_modifier_clauses(
         String::new()
     };
 
-    let limit_clause = if let Some((limit, offset)) = modifiers.limit_offset {
+    let limit = modifiers
+        .limit_offset
+        .filter(|_| modifiers.limits_in_query());
+    let limit_clause = if let Some((limit, offset)) = limit {
         format!(" LIMIT {} OFFSET {}", limit, offset)
     } else {
         String::new()
     };
 
-    (select_prefix, order_clause, limit_clause)
+    (order_clause, limit_clause)
 }
 
 /// Convert PostgreSqlColumnType to the abstract ColumnType used by condition.rs
@@ -773,11 +772,10 @@ impl PostgreSQLTable {
             .map_or_else(String::new, |number| format!(" ORDER BY {number}"))
     }
 
-    /// The `ORDER BY` of `modifiers`, in the table's order where that leaves rows equal.
-    fn with_row_order(&self, order_clause: String, modifiers: &SqlModifiers) -> String {
+    /// The `ORDER BY` of a query, in the table's order where that leaves rows equal.
+    fn with_row_order(&self, order_clause: String) -> String {
         match &self.row_number {
-            // The rows of a DISTINCT are not single rows of the table.
-            Some(number) if !modifiers.distinct => {
+            Some(number) => {
                 if order_clause.is_empty() {
                     self.in_row_order()
                 } else {
@@ -989,7 +987,7 @@ impl CodcelTable for PostgreSQLTable {
         let quoted_result_col = self.get_quoted_column_name(result_column_index);
         let quoted_search_col = self.get_quoted_column_name(search_column_index);
         let quoted_table = self.get_quoted_table_name();
-        let is_number = lookup_value.parse::<f64>().is_ok();
+        let is_number = lookup_value.parse::<f64>().is_ok_and(f64::is_finite);
         // Excel compares text without its case.
         let is_text = self
             .column_by_column_name(search_column_index)
@@ -2390,8 +2388,7 @@ impl CodcelTable for PostgreSQLTable {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let (select_prefix, order_clause, limit_clause) =
-            build_modifier_clauses(modifiers, &selected_cols);
+        let (order_clause, limit_clause) = build_modifier_clauses(modifiers, &selected_cols);
 
         // Aggregate query: returns a single scalar value
         if let Some(ref agg) = modifiers.aggregate {
@@ -2409,9 +2406,9 @@ impl CodcelTable for PostgreSQLTable {
 
         // Non-aggregate query with modifiers (DISTINCT, ORDER BY, LIMIT)
         let quoted_columns = quote_columns(columns);
-        let order_clause = self.with_row_order(order_clause, modifiers);
+        let order_clause = self.with_row_order(order_clause);
         let sql_query = format!(
-            "SELECT {select_prefix}{quoted_columns} FROM {quoted_table} WHERE {where_condition}{order_clause}{limit_clause}"
+            "SELECT {quoted_columns} FROM {quoted_table} WHERE {where_condition}{order_clause}{limit_clause}"
         );
 
         let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
@@ -2496,7 +2493,7 @@ impl CodcelTable for PostgreSQLTable {
         }
 
         if !area.is_empty() {
-            Ok(Value::AreaValue(area))
+            modifiers.arranged(Value::AreaValue(area), value_format)
         } else if if_empty.is_empty() {
             // Excel: nothing matches and no if_empty is #CALC!
             Err(filter_no_match_error())
@@ -2599,8 +2596,7 @@ impl CodcelTable for PostgreSQLTable {
             .filter(|s| !s.is_empty())
             .collect();
 
-        let (select_prefix, order_clause, limit_clause) =
-            build_modifier_clauses(modifiers, &selected_cols);
+        let (order_clause, limit_clause) = build_modifier_clauses(modifiers, &selected_cols);
 
         // Aggregate query
         if let Some(ref agg) = modifiers.aggregate {
@@ -2618,10 +2614,9 @@ impl CodcelTable for PostgreSQLTable {
         }
 
         let quoted_columns = quote_columns(columns);
-        let order_clause = self.with_row_order(order_clause, modifiers);
-        let sql_query = format!(
-            "SELECT {select_prefix}{quoted_columns} FROM {quoted_table}{order_clause}{limit_clause}"
-        );
+        let order_clause = self.with_row_order(order_clause);
+        let sql_query =
+            format!("SELECT {quoted_columns} FROM {quoted_table}{order_clause}{limit_clause}");
 
         let rows: Vec<PgRow> = sqlx::query(AssertSqlSafe(sql_query))
             .fetch_all(&self.db)
@@ -2705,7 +2700,7 @@ impl CodcelTable for PostgreSQLTable {
         }
 
         if !area.is_empty() {
-            Ok(Value::AreaValue(area))
+            modifiers.arranged(Value::AreaValue(area), value_format)
         } else {
             Err("ALL: No values found".into())
         }
@@ -3220,20 +3215,22 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         assert_eq!(
             build_modifier_clauses(&modifiers(), &cols),
-            (String::new(), String::new(), String::new())
+            (String::new(), String::new())
         );
     }
 
     #[test]
-    fn modifier_clauses_distinct_keeps_its_trailing_space() {
-        // The trailing space is load-bearing: callers interpolate
-        // `SELECT {select_prefix}{quoted_columns}` with no separator of their own.
+    fn modifier_clauses_leave_sort_and_unique_to_the_result() {
         let cols = vec!["c1".to_string()];
         let m = SqlModifiers {
             distinct: true,
+            order_by: Some(vec![(1, true)]),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).0, "DISTINCT ");
+        assert_eq!(
+            build_modifier_clauses(&m, &cols),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
@@ -3241,9 +3238,13 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
             order_by: Some(vec![(1, false)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).1, " ORDER BY \"c1\" ASC");
+        assert_eq!(
+            build_modifier_clauses(&m, &cols).0,
+            " ORDER BY \"c1\" ASC NULLS LAST"
+        );
     }
 
     #[test]
@@ -3251,9 +3252,13 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
             order_by: Some(vec![(2, true)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).1, " ORDER BY \"c2\" DESC");
+        assert_eq!(
+            build_modifier_clauses(&m, &cols).0,
+            " ORDER BY \"c2\" DESC NULLS LAST"
+        );
     }
 
     #[test]
@@ -3261,11 +3266,12 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
             order_by: Some(vec![(1, false), (2, true)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
         assert_eq!(
-            build_modifier_clauses(&m, &cols).1,
-            " ORDER BY \"c1\" ASC, \"c2\" DESC"
+            build_modifier_clauses(&m, &cols).0,
+            " ORDER BY \"c1\" ASC NULLS LAST, \"c2\" DESC NULLS LAST"
         );
     }
 
@@ -3274,9 +3280,13 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
             order_by: Some(vec![(0, false)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).1, " ORDER BY \"c1\" ASC");
+        assert_eq!(
+            build_modifier_clauses(&m, &cols).0,
+            " ORDER BY \"c1\" ASC NULLS LAST"
+        );
     }
 
     #[test]
@@ -3284,9 +3294,13 @@ mod tests {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
             order_by: Some(vec![(9, true)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).1, " ORDER BY \"c1\" DESC");
+        assert_eq!(
+            build_modifier_clauses(&m, &cols).0,
+            " ORDER BY \"c1\" DESC NULLS LAST"
+        );
     }
 
     #[test]
@@ -3296,23 +3310,22 @@ mod tests {
             limit_offset: Some((10, 5)),
             ..Default::default()
         };
-        assert_eq!(build_modifier_clauses(&m, &cols).2, " LIMIT 10 OFFSET 5");
+        assert_eq!(build_modifier_clauses(&m, &cols).1, " LIMIT 10 OFFSET 5");
     }
 
     #[test]
     fn modifier_clauses_combine_into_a_well_formed_statement() {
         let cols = vec!["c1".to_string(), "c2".to_string()];
         let m = SqlModifiers {
-            distinct: true,
             order_by: Some(vec![(2, true)]),
             limit_offset: Some((3, 0)),
             ..Default::default()
         };
-        let (prefix, order, limit) = build_modifier_clauses(&m, &cols);
+        let (order, limit) = build_modifier_clauses(&m, &cols);
         // Exactly the concatenation the call sites perform.
         assert_eq!(
-            format!("SELECT {prefix}\"c1\", \"c2\" FROM \"t\"{order}{limit}"),
-            "SELECT DISTINCT \"c1\", \"c2\" FROM \"t\" ORDER BY \"c2\" DESC LIMIT 3 OFFSET 0"
+            format!("SELECT \"c1\", \"c2\" FROM \"t\"{order}{limit}"),
+            "SELECT \"c1\", \"c2\" FROM \"t\" ORDER BY \"c2\" DESC NULLS LAST LIMIT 3 OFFSET 0"
         );
     }
 
@@ -3323,6 +3336,7 @@ mod tests {
         // unconditionally, so an empty column list panics rather than erroring.
         let m = SqlModifiers {
             order_by: Some(vec![(1, false)]),
+            limit_offset: Some((1, 0)),
             ..Default::default()
         };
         let _ = build_modifier_clauses(&m, &[]);

@@ -17,12 +17,16 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- `SORT` and `UNIQUE` of a table's rows follow Excel: text is sorted whatever its case, and rows that are equal stay in
+  the table's order. The database sorted them, with capitals first. A sort column that the rows do not have is `#VALUE!`.
+  Blank cells are last, whichever the order, and `UNIQUE` ignores the case of text.
 - `INDEX` of a whole column (row 0) gives a column, and of a whole row (column 0) a row. Both were lists, which
   `TAKE`, `ROWS` and `HSTACK` read as one row and calculations with a range as a column.
 - `MATCH` and `XMATCH` give the right row number, `VLOOKUP`, `XLOOKUP` and `MATCH` find the first of
   several equal values, and `INDEX` by row number reads the right row. PostgreSQL can start to read a large
   table anywhere, and an updated row moves. Whole columns and filtered rows come in the table's order too.
 - `VLOOKUP` finds text whatever its case, as `MATCH` and `XLOOKUP` do.
+- Text such as `nan`, `inf` or `infinity` looked for in a table is text. It was read as a number.
 - A Parquet file is loaded in its order, and not all of it is held in memory. Parts of a large one
   were loaded in any order.
 - A table with 33 or more columns and 2,000 or more rows loads. It failed with "too many
